@@ -31,6 +31,8 @@ struct antenna_div_tracker {
 	int8_t last_rssi[ANTENNA_DIV_ANT_COUNT];
 	uint16_t samples[ANTENNA_DIV_ANT_COUNT];
 	uint16_t losses[ANTENNA_DIV_ANT_COUNT];
+	/* Gaps that straddled an antenna switch: no port can own them. */
+	uint16_t losses_amb;
 	uint8_t active_ant;
 	bool seen;
 };
@@ -48,6 +50,10 @@ void antenna_div_policy_note_rx(struct antenna_div_stats *stats, uint8_t tracker
 				uint8_t ant, int8_t rssi);
 void antenna_div_policy_note_loss(struct antenna_div_stats *stats, uint8_t tracker_id,
 				  uint8_t ant);
+void antenna_div_policy_note_loss_ambiguous(struct antenna_div_stats *stats, uint8_t tracker_id);
+
+/* Antenna of the tracker's last successful reception, 0 before the first one. */
+uint8_t antenna_div_policy_last_ant(const struct antenna_div_stats *stats, uint8_t tracker_id);
 
 /* dBm * 8 EMA for one antenna, 0 when the antenna has no sample yet. */
 int16_t antenna_div_policy_ema_q3(const struct antenna_div_tracker *tracker, uint8_t ant);

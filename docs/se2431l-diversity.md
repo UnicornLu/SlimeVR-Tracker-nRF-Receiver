@@ -97,8 +97,9 @@ Two details matter:
    puts the radio port near -3 dBm.
    The build-time check in src/connection/esb.c therefore compares
    CONFIG_RADIO_TX_POWER - CONFIG_ANT_DIV_PA_GAIN_DB against
-   CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM (default 8 dBm, the nRF52 maximum), so a
-   target the radio cannot reach fails the build instead of silently clamping.
+   CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM (default 0 dBm; raise it only after
+   measuring the PA output), so a target the radio cannot reach fails the
+   build instead of silently clamping.
    Calibrate on real hardware: PA compression, supply voltage and antenna VSWR
    all shift the usable level.
 
@@ -135,16 +136,24 @@ receive path, so the antenna never changes in the middle of a packet. Window
 mode is the default because it spreads each antenna over many TDMA rounds.
 
 Statistics: per tracker (up to 16) and per antenna, an RSSI EMA (alpha = 1/8,
-stored as dBm * 8), sample count, sequence-gap count and last RSSI. The console
-prints ANT1 and ANT2 side by side plus the delta:
+stored as dBm * 8), sample count, sequence-gap count and last RSSI. A sequence
+gap is charged to the antenna of the tracker's last good packet, but only when
+the antenna did not rotate in between; a gap that straddles a rotation goes to
+a separate `amb` column because no port can own it. The console prints ANT1 and
+ANT2 side by side plus the delta:
 
     antdiv status
     Antenna diversity: enabled, mode=window, current=ANT1
-      trk   ANT1 dBm  n1  loss1    ANT2 dBm  n2  loss2   d(ANT1-ANT2)
-        3    -58.3   120      2     -61.0   118      1    +2.7
+      trk   ANT1 dBm  n1  loss1    ANT2 dBm  n2  loss2  amb   d(ANT1-ANT2)
+        3    -58.3   120      2     -61.0   118      1    0    +2.7
 
-The delta is only meaningful when both antennas have enough samples; window
-mode guarantees that after a few seconds.
+An antenna with no samples prints `n/a` instead of 0.0 dBm, and the delta is
+only printed when both sides have samples. The integer q3 EMA has a 3 q3
+(0.375 dB) deadband, well below the 2 dB shadowing of a real link.
+
+If a GPIO write ever fails (`gpio_pin_set_dt()` error), the module stops
+sampling and reports `ant-sel GPIO write failed` instead of labelling samples
+with an antenna the hardware never selected; the fault latches until reboot.
 
 ## 5. Why a single radio cannot get full diversity gain
 
@@ -236,6 +245,9 @@ datasheet and the nRF21540 OPS. Still useful:
 
 - Host tests: python tests/host/antenna_div/run.py (statistics, EMA, mode
   selection, saturation, invalid input).
+- Simulator: NO_SANITIZE=1 python tests/host/antenna_div/sim/run.py (the real
+  antenna_div.c/.h on stub Zephyr APIs: WINDOW/ALT timing, 32-bit wrap, GPIO
+  faults, gap attribution, 20 s 10-tracker fleet).
 - Build with docs/overlays/se2431l-fem.conf and .overlay on a FEM-capable
   board; without CONFIG_ANT_DIV the firmware must build unchanged.
 - On hardware: antdiv status must show both antennas and the printed current

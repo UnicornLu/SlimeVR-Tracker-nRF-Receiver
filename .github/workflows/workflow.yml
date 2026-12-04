@@ -194,6 +194,9 @@ jobs:
       - name: 🧪 Host Tests - Antenna Diversity
         run: python3 tests/host/antenna_div/run.py
 
+      - name: 🧪 Host Tests - Antenna Diversity Simulator
+        run: python3 tests/host/antenna_div/sim/run.py
+
   build:
     needs: setup
     strategy:

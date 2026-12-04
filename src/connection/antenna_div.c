@@ -18,6 +18,8 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/printk.h>
 
+#include <string.h>
+
 LOG_MODULE_REGISTER(antenna_div, LOG_LEVEL_INF);
 
 #define ANTDIV_NODE DT_NODELABEL(antdiv)
@@ -42,17 +44,33 @@ static uint32_t rotation;
 static uint32_t window_start_ms;
 static uint32_t packet_count;
 static uint8_t current_ant;
+/* Rotation counter at each tracker's last successful packet (gap attribution). */
+static uint32_t last_rot[ANTENNA_DIV_TRACKERS];
 static bool gpio_ready;
 static const char *unavailable_reason = "not initialized";
 
 static void apply_antenna(uint8_t ant)
 {
-	current_ant = (ant != 0U) ? 1U : 0U;
+	uint8_t target = (ant != 0U) ? 1U : 0U;
+
 #if ANTDIV_HAS_GPIO
 	if (gpio_ready) {
-		(void)gpio_pin_set_dt(&ant_sel_gpio, current_ant);
+		int err = gpio_pin_set_dt(&ant_sel_gpio, target);
+
+		if (err != 0) {
+			/*
+			 * The switch did not move: keep current_ant on the level the
+			 * hardware still drives so samples are never mislabelled, and
+			 * latch the fault for the console.
+			 */
+			gpio_ready = false;
+			unavailable_reason = "ant-sel GPIO write failed";
+			return;
+		}
 	}
 #endif
+
+	current_ant = target;
 }
 
 static void rotate_antenna(void)
@@ -115,6 +133,7 @@ enum antenna_div_mode antenna_div_get_mode(void)
 void antenna_div_reset_stats(void)
 {
 	antenna_div_policy_reset(&ant_stats);
+	memset(last_rot, 0, sizeof(last_rot));
 	rotation = 0U;
 	packet_count = 0U;
 	window_start_ms = k_uptime_get_32();
@@ -135,6 +154,7 @@ void antenna_div_set_mode(enum antenna_div_mode mode)
 	}
 
 	ant_mode = mode;
+	memset(last_rot, 0, sizeof(last_rot));
 	rotation = 0U;
 	packet_count = 0U;
 	window_start_ms = k_uptime_get_32();
@@ -153,9 +173,32 @@ void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
 		return;
 	}
 
+	uint8_t lost_ant = antenna_div_policy_last_ant(&ant_stats, tracker_id);
+	uint32_t rot_at_last = 0U;
+	bool seen_before = false;
+	bool valid_id = tracker_id < ANTENNA_DIV_TRACKERS;
+
+	if (valid_id) {
+		rot_at_last = last_rot[tracker_id];
+		seen_before = ant_stats.tracker[tracker_id].seen;
+	}
+
 	antenna_div_policy_note_rx(&ant_stats, tracker_id, current_ant, rssi);
+	if (valid_id) {
+		last_rot[tracker_id] = rotation;
+	}
+
 	if (gap) {
-		antenna_div_policy_note_loss(&ant_stats, tracker_id, current_ant);
+		/*
+		 * The missing frames arrived between the last successful packet and
+		 * this one. If the antenna rotated in that interval the loss cannot
+		 * be credited to either port, so keep it in the ambiguous bucket.
+		 */
+		if (!seen_before || rot_at_last != rotation) {
+			antenna_div_policy_note_loss_ambiguous(&ant_stats, tracker_id);
+		} else {
+			antenna_div_policy_note_loss(&ant_stats, tracker_id, lost_ant);
+		}
 	}
 
 	switch (ant_mode) {
@@ -182,6 +225,10 @@ void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
 
 void antenna_div_service(void)
 {
+	if (!gpio_ready) {
+		return;
+	}
+
 	if (ant_mode == ANTENNA_DIV_MODE_WINDOW) {
 		uint32_t now = k_uptime_get_32();
 
@@ -205,6 +252,31 @@ static void print_rssi_q3(int16_t ema_q3)
 	printk("%4d.%d", (int)whole, (int)frac);
 }
 
+static void print_rssi_or_na(const struct antenna_div_tracker *t, uint8_t ant)
+{
+	if (t->samples[ant] == 0U) {
+		printk("   n/a");
+		return;
+	}
+
+	print_rssi_q3(antenna_div_policy_ema_q3(t, ant));
+}
+
+static void print_delta(const struct antenna_div_tracker *t)
+{
+	if (t->samples[0] == 0U || t->samples[1] == 0U) {
+		printk("   n/a\n");
+		return;
+	}
+
+	int32_t delta_q3 = (int32_t)antenna_div_policy_ema_q3(t, 0U) -
+			   (int32_t)antenna_div_policy_ema_q3(t, 1U);
+	int32_t mag = (delta_q3 < 0) ? -delta_q3 : delta_q3;
+
+	printk("   %s%d.%d\n", (delta_q3 < 0) ? "-" : "+", (int)(mag / 8),
+	       (int)((mag % 8) * 10 / 8));
+}
+
 void antenna_div_print_status(void)
 {
 	antenna_div_service();
@@ -218,7 +290,7 @@ void antenna_div_print_status(void)
 		return;
 	}
 
-	printk("  trk   ANT1 dBm  n1  loss1    ANT2 dBm  n2  loss2   d(ANT1-ANT2)\n");
+	printk("  trk   ANT1 dBm  n1  loss1    ANT2 dBm  n2  loss2  amb   d(ANT1-ANT2)\n");
 
 	unsigned int shown = 0U;
 
@@ -229,18 +301,14 @@ void antenna_div_print_status(void)
 			continue;
 		}
 
-		int16_t e0 = antenna_div_policy_ema_q3(t, 0U);
-		int16_t e1 = antenna_div_policy_ema_q3(t, 1U);
-		int16_t delta_q3 = (int16_t)(e0 - e1);
-
 		printk("  %3u   ", (unsigned int)i);
-		print_rssi_q3(e0);
+		print_rssi_or_na(t, 0U);
 		printk("  %4u  %5u    ", (unsigned int)t->samples[0],
 		       (unsigned int)t->losses[0]);
-		print_rssi_q3(e1);
-		printk("  %4u  %5u   %+4d.%d\n", (unsigned int)t->samples[1],
-		       (unsigned int)t->losses[1], (int)(delta_q3 / 8),
-		       (int)(((delta_q3 % 8) < 0 ? -(delta_q3 % 8) : (delta_q3 % 8)) * 10 / 8));
+		print_rssi_or_na(t, 1U);
+		printk("  %4u  %5u  %3u", (unsigned int)t->samples[1],
+		       (unsigned int)t->losses[1], (unsigned int)t->losses_amb);
+		print_delta(t);
 		shown++;
 	}
 

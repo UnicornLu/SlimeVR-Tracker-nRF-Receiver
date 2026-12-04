@@ -16,8 +16,9 @@ static int16_t ema_step(int16_t current_q3, int16_t sample_q3)
 		step = (int16_t)((delta + (1 << (ANTENNA_DIV_EMA_SHIFT - 1))) >>
 				 ANTENNA_DIV_EMA_SHIFT);
 	} else {
-		step = (int16_t)((delta - (1 << (ANTENNA_DIV_EMA_SHIFT - 1))) >>
-				 ANTENNA_DIV_EMA_SHIFT);
+		/* Division rounds toward zero: -8..-4 -> -1, -3..0 -> 0. */
+		step = (int16_t)((delta - (1 << (ANTENNA_DIV_EMA_SHIFT - 1))) /
+				 (1 << ANTENNA_DIV_EMA_SHIFT));
 	}
 
 	return (int16_t)(current_q3 + step);
@@ -87,6 +88,24 @@ void antenna_div_policy_note_loss(struct antenna_div_stats *stats, uint8_t track
 	}
 
 	saturate_inc(&stats->tracker[tracker_id].losses[ant]);
+}
+
+void antenna_div_policy_note_loss_ambiguous(struct antenna_div_stats *stats, uint8_t tracker_id)
+{
+	if (stats == NULL || tracker_id >= ANTENNA_DIV_TRACKERS) {
+		return;
+	}
+
+	saturate_inc(&stats->tracker[tracker_id].losses_amb);
+}
+
+uint8_t antenna_div_policy_last_ant(const struct antenna_div_stats *stats, uint8_t tracker_id)
+{
+	if (stats == NULL || tracker_id >= ANTENNA_DIV_TRACKERS) {
+		return 0U;
+	}
+
+	return stats->tracker[tracker_id].active_ant;
 }
 
 int16_t antenna_div_policy_ema_q3(const struct antenna_div_tracker *tracker, uint8_t ant)
