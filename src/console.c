@@ -1155,6 +1155,7 @@ static void console_thread(void)
 				printk("RSSI scan started\n");
 			}
 		} else if (strcmp(argv[0], command_antdiv) == 0) {
+#if defined(CONFIG_ANT_DIV)
 			if (argc > 2) {
 				printk("Usage: antdiv [status|ant1|ant2|window|alt|off|reset]\n");
 			} else if (!antenna_div_available()) {
@@ -1183,6 +1184,10 @@ static void console_thread(void)
 			} else {
 				printk("Usage: antdiv [status|ant1|ant2|window|alt|off|reset]\n");
 			}
+#else
+			/* ANT_DIV_WINDOW_MS and friends are undefined when the feature is off. */
+			printk("Antenna diversity is not compiled in (CONFIG_ANT_DIV=y required)\n");
+#endif
 		} else if (strcmp(argv[0], command_channel) == 0) {
 			if (!arg) {
 				printk("Usage: channel <0-100>\n");
