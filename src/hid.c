@@ -28,12 +28,13 @@
 #include "rcv_cmd.h"
 #include "rcv_hid_cmd.h"
 #include "usb.h"
+#include "tracker_events.h"
 
 #include <limits.h>
 #include <zephyr/kernel.h>
 #include <zephyr/usb/class/usbd_hid.h>
 
-static struct k_work report_send;
+static struct k_work_delayable report_send;
 
 static struct tracker_report {
 	uint8_t data[16];
@@ -54,6 +55,8 @@ BUILD_ASSERT((MAX_REPORTS & (MAX_REPORTS - 1)) == 0, "MAX_REPORTS must be power 
  */
 struct hid_fifo_slot {
 	uint8_t data[16];
+	/* Zero identifies ordinary records, which never undergo lease filtering. */
+	uint32_t subscription_generation;
 	atomic_t seq;
 };
 
@@ -75,7 +78,7 @@ static bool hid_fifo_is_priority(uint8_t type)
 	return type == RCV_HID_TYPE_CMD_ACK || (type >= 0xF0 && type <= 0xF7);
 }
 
-static bool hid_fifo_try_push(const uint8_t data[16], bool priority)
+static bool hid_fifo_try_push(const uint8_t data[16], bool priority, uint32_t generation)
 {
 	uint32_t pos;
 
@@ -102,12 +105,13 @@ static bool hid_fifo_try_push(const uint8_t data[16], bool priority)
 	 * means slot is ready. Never spin here — producers include ESB EVENT IRQ.
 	 */
 	memcpy(slot->data, data, sizeof(slot->data));
+	slot->subscription_generation = generation;
 	atomic_set(&slot->seq, (atomic_val_t)(pos + 1));
 	return true;
 }
 
 /* Peek without consuming — consume only after USB submit succeeds. */
-static size_t hid_fifo_peek_batch(struct tracker_report *out, size_t max)
+static size_t hid_fifo_peek_batch(struct tracker_report *out, uint32_t *generations, size_t max)
 {
 	size_t n = 0;
 	uint32_t read = (uint32_t)atomic_get(&hid_fifo_read_pos);
@@ -119,6 +123,7 @@ static size_t hid_fifo_peek_batch(struct tracker_report *out, size_t max)
 			break;
 		}
 		memcpy(out[n].data, slot->data, sizeof(out[n].data));
+		generations[n] = slot->subscription_generation;
 		n++;
 	}
 	return n;
@@ -149,7 +154,9 @@ static bool hid_ready;
 static uint32_t hid_idle_duration_ms;
 
 #define HID_EP_BUSY_FLAG	0
-#define REPORT_PERIOD		K_MSEC(1) // streaming reports
+/* Coalesce newly queued records; retry only while a submission needs service. */
+#define REPORT_PERIOD		K_MSEC(1)
+#define HID_REGISTRATION_PERIOD K_MSEC(100)
 #define HID_EP_REPORT_COUNT 4
 #define HID_TPS_UPDATE_INTERVAL_MS 1000
 #define HID_STATS_POLL_INTERVAL_MS 200
@@ -176,6 +183,7 @@ struct hid_stats_state {
 	atomic_t last_tps_time;
 	atomic_t last_report_time;
 	atomic_t had_activity;
+	atomic_t started;
 };
 
 static struct hid_stats_state hid_stats = {
@@ -206,8 +214,8 @@ static const uint8_t hid_report_desc[] = {
 	HID_END_COLLECTION,
 };
 
-uint16_t sent_device_addr = 0;
-int64_t last_registration_sent = 0;
+static uint16_t sent_device_addr = 0;
+static int64_t last_registration_sent = 0;
 
 //|type    |description
 //|TX   255|registration: associate tracker id with device address
@@ -222,12 +230,19 @@ int64_t last_registration_sent = 0;
 //|TX   251|seq     |opcode  |status  |result---------------------------------------------------------------|
 //|RX   254|seq     |opcode  |flags   |args-----------------------------------------------------------------|
 
-static void packet_device_addr(uint8_t *report, uint16_t id) // associate id and tracker address
+static bool packet_device_addr(uint8_t *report, uint16_t id) // associate id and tracker address
 {
+	unsigned int key = irq_lock();
+	if (stored_trackers > MAX_TRACKERS || id >= stored_trackers || id >= MAX_TRACKERS) {
+		irq_unlock(key);
+		return false;
+	}
+	memcpy(&report[2], &stored_tracker_addr[id], 6);
+	irq_unlock(key);
 	report[0] = RCV_HID_TYPE_DEVICE_ADDR;
 	report[1] = id;
-	memcpy(&report[2], &stored_tracker_addr[id], 6);
 	memset(&report[8], 0, 8); // last 8 bytes unused for now
+	return true;
 }
 
 static void hid_stats_record_reports(uint32_t reports)
@@ -235,29 +250,28 @@ static void hid_stats_record_reports(uint32_t reports)
 	if (reports == 0U)
 		return;
 
-	int64_t now = k_uptime_get();
+	uint32_t now = k_uptime_get_32();
 
-	atomic_val_t last_tps = atomic_get(&hid_stats.last_tps_time);
-	if (last_tps == 0) {
-		atomic_cas(&hid_stats.last_tps_time, 0, now);
+	if (atomic_cas(&hid_stats.started, 0, 1)) {
+		atomic_set(&hid_stats.last_tps_time, (atomic_val_t)now);
 	}
 
 	atomic_add(&hid_stats.reports_in_interval, (atomic_val_t)reports);
-	atomic_set(&hid_stats.last_report_time, now);
+	atomic_set(&hid_stats.last_report_time, (atomic_val_t)now);
 	atomic_set(&hid_stats.had_activity, 1);
 
-	last_tps = atomic_get(&hid_stats.last_tps_time);
+	uint32_t last_tps = (uint32_t)atomic_get(&hid_stats.last_tps_time);
 	if (now - last_tps >= HID_TPS_UPDATE_INTERVAL_MS) {
 		atomic_val_t interval_reports = atomic_set(&hid_stats.reports_in_interval, 0);
 		atomic_set(&hid_stats.current_tps, interval_reports);
-		atomic_set(&hid_stats.last_tps_time, now);
+		atomic_set(&hid_stats.last_tps_time, (atomic_val_t)now);
 	}
 }
 
-static void hid_stats_update_idle_if_needed(int64_t now)
+static void hid_stats_update_idle_if_needed(uint32_t now)
 {
-	atomic_val_t last_tps = atomic_get(&hid_stats.last_tps_time);
-	if (last_tps == 0) {
+	uint32_t last_tps = (uint32_t)atomic_get(&hid_stats.last_tps_time);
+	if (!atomic_get(&hid_stats.started)) {
 		return;
 	}
 
@@ -267,12 +281,12 @@ static void hid_stats_update_idle_if_needed(int64_t now)
 			atomic_set(&hid_stats.current_tps, interval_reports);
 			atomic_set(&hid_stats.reports_in_interval, 0);
 		} else {
-			atomic_val_t last_report = atomic_get(&hid_stats.last_report_time);
-			if (last_report && now - last_report >= HID_TPS_UPDATE_INTERVAL_MS) {
+			uint32_t last_report = (uint32_t)atomic_get(&hid_stats.last_report_time);
+			if (now - last_report >= HID_TPS_UPDATE_INTERVAL_MS) {
 				atomic_set(&hid_stats.current_tps, 0);
 			}
 		}
-		atomic_set(&hid_stats.last_tps_time, now);
+		atomic_set(&hid_stats.last_tps_time, (atomic_val_t)now);
 	}
 }
 
@@ -293,6 +307,8 @@ static uint16_t max_dropped_reports = 0;
 static uint32_t tracker_drops[MAX_TRACKERS] = {0};
 static uint32_t total_dropped_reports = 0;
 static uint32_t total_tracker_drops[MAX_TRACKERS] = {0};
+/* Only the logging thread uses this snapshot. */
+static uint32_t logged_tracker_drops[MAX_TRACKERS];
 
 uint32_t hid_get_total_drop_count(void)
 {
@@ -305,27 +321,52 @@ uint32_t hid_get_total_tracker_drop_count(uint8_t tracker_id)
 }
 
 
+static void hid_fill_padding(struct tracker_report *out, uint8_t tracker_count)
+{
+	if (tracker_count > 0 && tracker_count <= MAX_TRACKERS) {
+		sent_device_addr %= tracker_count;
+		bool valid = packet_device_addr(out->data, sent_device_addr);
+		sent_device_addr = (sent_device_addr + 1) % tracker_count;
+		if (valid) {
+			return;
+		}
+	}
+	memset(out->data, 0, sizeof(out->data));
+	out->data[0] = 0xF8;
+}
+
 static void send_report(struct k_work *work)
 {
 	if (!receiver_usb_is_enabled()) return;
 	if (!receiver_usb_is_configured()) return;
 	if (!hid_ready) return;
-	if (!stored_trackers) return;
 
-	if (hid_fifo_is_empty() && k_uptime_get() - 100 < last_registration_sent) {
-		return; // send registrations only every 100ms
+	uint8_t tracker_count = stored_trackers;
+	bool fifo_empty = hid_fifo_is_empty();
+	if (fifo_empty && (tracker_count == 0 || k_uptime_get() - 100 < last_registration_sent)) {
+		return; // send registrations only every 100ms when trackers are stored
 	}
 
 	int ret;
 
 	if (!atomic_test_and_set_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG)) {
-		size_t reports_to_send = hid_fifo_peek_batch(ep_report_buffer, HID_EP_REPORT_COUNT);
+		uint32_t generations[HID_EP_REPORT_COUNT];
+		size_t reports_to_send = hid_fifo_peek_batch(ep_report_buffer, generations,
+							    HID_EP_REPORT_COUNT);
 
 		int epind = (int)reports_to_send;
 		for (; epind < HID_EP_REPORT_COUNT; epind++) {
-			if (stored_trackers > 0) {
-				packet_device_addr(ep_report_buffer[epind].data, sent_device_addr);
-				sent_device_addr = (sent_device_addr + 1) % stored_trackers;
+			hid_fill_padding(&ep_report_buffer[epind], tracker_count);
+		}
+
+		/* Recheck immediately before submission, including every retry. An
+		 * invalid entry is consumed only when its replacement is submitted.
+		 */
+		uint32_t now_ms = k_uptime_get_32();
+		for (size_t i = 0; i < reports_to_send; i++) {
+			if (generations[i] != 0 &&
+			    !tracker_events_hid_valid(ep_report_buffer[i].data, generations[i], now_ms)) {
+				hid_fill_padding(&ep_report_buffer[i], tracker_count);
 			}
 		}
 
@@ -333,6 +374,7 @@ static void send_report(struct k_work *work)
 					       (uint8_t *)ep_report_buffer);
 
 		if (ret != 0) {
+			k_work_schedule(&report_send, REPORT_PERIOD);
 			atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
 			static int64_t last_err_log;
 			int64_t now = k_uptime_get();
@@ -343,6 +385,10 @@ static void send_report(struct k_work *work)
 		} else {
 			hid_fifo_consume(reports_to_send);
 			last_registration_sent = k_uptime_get();
+			/* Anchor idle registration to the last successful report, not to
+			 * an unrelated periodic phase after streaming becomes idle.
+			 */
+			k_timer_start(&event_timer, HID_REGISTRATION_PERIOD, HID_REGISTRATION_PERIOD);
 			if (reports_to_send > 0U) {
 				hid_stats_record_reports((uint32_t)reports_to_send);
 			}
@@ -361,7 +407,7 @@ static void hid_dropped_reports_logging(void)
 		k_msleep(HID_STATS_POLL_INTERVAL_MS);
 
 		int64_t now = k_uptime_get();
-		hid_stats_update_idle_if_needed(now);
+		hid_stats_update_idle_if_needed(k_uptime_get_32());
 
 		// Only log when detailed stats are enabled
 		if (!esb_get_stats_detailed_enabled()) {
@@ -373,16 +419,22 @@ static void hid_dropped_reports_logging(void)
 			bool had_activity = false;
 			uint32_t current_tps = hid_stats_snapshot(&had_activity);
 
-			if (dropped_reports)
-				LOG_INF("Dropped reports: %u (max: %u)", dropped_reports, max_dropped_reports);
+			unsigned int key = irq_lock();
+			uint32_t drops = dropped_reports;
+			uint16_t peak = max_dropped_reports;
 			dropped_reports = 0;
 			max_dropped_reports = 0;
-
 			for (int i = 0; i < MAX_TRACKERS; i++) {
-				if (tracker_drops[i]) {
-					LOG_INF("HID drops trk %u: %u", i, tracker_drops[i]);
-					tracker_drops[i] = 0;
-				}
+				logged_tracker_drops[i] = tracker_drops[i];
+				tracker_drops[i] = 0;
+			}
+			irq_unlock(key);
+
+			if (drops)
+				LOG_INF("Dropped reports: %u (max: %u)", drops, peak);
+			for (int i = 0; i < MAX_TRACKERS; i++) {
+				if (logged_tracker_drops[i])
+					LOG_INF("HID drops trk %u: %u", i, logged_tracker_drops[i]);
 			}
 
 			if (had_activity && current_tps != last_logged_tps) {
@@ -415,14 +467,14 @@ static uint8_t rssi_smooth_update(uint8_t tracker_id, int8_t new_rssi)
 
 	// 首次初始化，直接使用当前值
 	if (!state->initialized) {
-		state->ema_value = (int16_t)new_rssi << 8;  // 左移8位作为定点数
+		state->ema_value = (int16_t)new_rssi * 256;  // Q8 fixed point
 		state->initialized = true;
 		return (uint8_t)new_rssi;
 	}
 
 	// EMA计算: EMA = alpha * new + (1 - alpha) * old_EMA
 	// 定点数实现: EMA = (alpha * new * 256 + (256 - alpha) * old_EMA) / 256
-	int32_t new_scaled = (int32_t)new_rssi << 8;  // new * 256
+	int32_t new_scaled = (int32_t)new_rssi * 256;
 	int32_t alpha_term = (int32_t)RSSI_EMA_ALPHA * new_scaled;  // alpha * new * 256
 	int32_t beta_term = (256 - RSSI_EMA_ALPHA) * state->ema_value;  // (1-alpha) * old_EMA
 
@@ -442,16 +494,10 @@ void hid_reset_rssi_smooth(uint8_t tracker_id)
 	}
 }
 
-// 重置所有tracker的RSSI平滑状态
-void hid_reset_all_rssi_smooth(void)
-{
-	memset(rssi_states, 0, sizeof(rssi_states));
-}
-
 /* Below ESB_THREAD_PRIORITY; must not compete with radio housekeeping. */
 K_THREAD_DEFINE(hid_dropped_reports_logging_thread, 256, hid_dropped_reports_logging, NULL, NULL, NULL, HID_DROPPED_REPORTS_LOGGING_PRIORITY, 0, 0);
 
-static void handle_output_report(const uint8_t *buf, uint16_t len)
+static void handle_output_report(const uint8_t *buf, uint16_t len, uint32_t usb_generation)
 {
 	if (len == 0) {
 		return;
@@ -469,7 +515,7 @@ static void handle_output_report(const uint8_t *buf, uint16_t len)
 
 	if (report_type == RCV_HID_TYPE_CMD) {
 		uint8_t ack[RCV_HID_CMD_LEN];
-		if (rcv_cmd_process_hid(buf, len, ack)) {
+		if (rcv_cmd_process_hid(buf, len, usb_generation, ack)) {
 			hid_write_packet_n(ack, 0);
 		}
 	}
@@ -479,9 +525,12 @@ static void handle_output_report(const uint8_t *buf, uint16_t len)
 struct hid_cmd_msg {
 	uint8_t len;
 	uint8_t data[RCV_HID_CMD_LEN];
+	uint32_t usb_generation;
 };
 
-K_MSGQ_DEFINE(hid_cmd_msgq, sizeof(struct hid_cmd_msg), 4, 4);
+static char __noinit __aligned(4) _k_fifo_buf_hid_cmd_msgq[4 * sizeof(struct hid_cmd_msg)];
+static STRUCT_SECTION_ITERABLE(k_msgq, hid_cmd_msgq) =
+	Z_MSGQ_INITIALIZER(hid_cmd_msgq, _k_fifo_buf_hid_cmd_msgq, sizeof(struct hid_cmd_msg), 4);
 
 static void hid_cmd_work_handler(struct k_work *work)
 {
@@ -489,7 +538,7 @@ static void hid_cmd_work_handler(struct k_work *work)
 	struct hid_cmd_msg msg;
 
 	while (k_msgq_get(&hid_cmd_msgq, &msg, K_NO_WAIT) == 0) {
-		handle_output_report(msg.data, msg.len);
+		handle_output_report(msg.data, msg.len, msg.usb_generation);
 	}
 }
 
@@ -503,6 +552,7 @@ static void enqueue_hid_cmd(const uint8_t *buf, uint16_t len)
 		return;
 	}
 	msg.len = (uint8_t)MIN(len, sizeof(msg.data));
+	msg.usb_generation = tracker_events_usb_generation();
 	memcpy(msg.data, buf, msg.len);
 	if (k_msgq_put(&hid_cmd_msgq, &msg, K_NO_WAIT) != 0) {
 		LOG_WRN("HID CMD queue full, dropping");
@@ -522,7 +572,7 @@ static void dispatch_output_report(const uint8_t *buf, uint16_t len)
 		enqueue_hid_cmd(buf, len);
 		return;
 	}
-	handle_output_report(buf, len);
+	handle_output_report(buf, len, tracker_events_usb_generation());
 }
 
 static void int_in_ready_cb(const struct device *dev)
@@ -535,6 +585,12 @@ static void int_in_ready_cb(const struct device *dev)
 		if (receiver_usb_is_configured() && hid_ready) {
 			LOG_WRN("IN endpoint callback without preceding buffer write");
 		}
+	}
+	if (!hid_fifo_is_empty()) {
+		/* Backlog is already coalesced. Do not add another USB frame of
+		 * holdoff, even if a producer armed a later batching deadline.
+		 */
+		k_work_reschedule(&report_send, K_NO_WAIT);
 	}
 }
 
@@ -560,7 +616,10 @@ static void iface_ready_cb(const struct device *dev, const bool ready)
 
 	hid_ready = ready;
 	if (!ready) {
+		tracker_events_usb_reset();
 		atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
+	} else {
+		k_work_schedule(&report_send, REPORT_PERIOD);
 	}
 }
 
@@ -609,7 +668,7 @@ static void on_idle_cb(const struct device *dev, const uint8_t report_id, const 
 	}
 
 	hid_idle_duration_ms = duration;
-	k_work_submit(&report_send);
+	k_work_schedule(&report_send, REPORT_PERIOD);
 }
 
 static uint32_t get_idle_cb(const struct device *dev, const uint8_t report_id)
@@ -633,8 +692,10 @@ static void output_report_cb(const struct device *dev, const uint16_t len, const
 static void report_event_handler(struct k_timer *dummy)
 {
 	ARG_UNUSED(dummy);
-	if (receiver_usb_is_enabled()) {
-		k_work_submit(&report_send);
+	/* Registration heartbeat is the only periodic sender wakeup. */
+	if (stored_trackers > 0 && receiver_usb_is_enabled() &&
+	    receiver_usb_is_configured() && hid_ready) {
+		k_work_schedule(&report_send, K_NO_WAIT);
 	}
 }
 
@@ -651,8 +712,11 @@ static const struct hid_device_ops ops = {
 static void hid_usb_state_changed(bool configured)
 {
 	if (!configured) {
+		tracker_events_usb_reset();
 		hid_ready = false;
 		atomic_clear_bit(hid_ep_in_busy, HID_EP_BUSY_FLAG);
+	} else {
+		k_work_schedule(&report_send, REPORT_PERIOD);
 	}
 }
 
@@ -678,8 +742,8 @@ static int composite_pre_init(void)
 	}
 
 	hid_fifo_init();
-	k_work_init(&report_send, send_report);
-	k_timer_start(&event_timer, REPORT_PERIOD, REPORT_PERIOD);
+	k_work_init_delayable(&report_send, send_report);
+	k_timer_start(&event_timer, HID_REGISTRATION_PERIOD, HID_REGISTRATION_PERIOD);
 	receiver_usb_set_state_callback(hid_usb_state_changed);
 	rcv_cmd_set_async_ack(hid_async_cmd_ack);
 
@@ -703,11 +767,14 @@ SYS_INIT(composite_pre_init, APPLICATION, CONFIG_KERNEL_INIT_PRIORITY_DEVICE);
 //|RX     0|id      |batt    |batt_v  |temp    |brd_id  |mcu_id  |resv----|imu_id  |mag_id  |fw_date          |major   |minor   |patch   |rssi    |
 //|RX     1|id      |q0               |q1               |q2               |q3               |a0               |a1               |a2               |
 //|RX     2|id      |batt    |batt_v  |temp    |q_buf                              |a0               |a1               |a2               |rssi    |
-//|RX     3|id      |svr_stat|status  |resv----------------------------------------------------------------------------------------------|rssi    |
+//|RX     3|id      |svr_stat|status  |received|lost    |resv----------------------------------------------------------------------------|rssi    |
 //|RX     4|id      |q0               |q1               |q2               |q3               |m0               |m1               |m2               |
 //|RX     5|id      |runtime                                                                |resv----------------------------------------|rssi    |
 //|RX     6|id      |button  |sleeptime        |resv-------------------------------------------------------------------------------------|rssi    |
 //|RX     7|id      |button  |sleeptime        |q_buf                              |a0               |a1               |a2               |rssi    |
+
+// Type 3 reports unreported RF received/lost counts (not rates), up to 255
+// each. Counts are accounted for on HID FIFO admission, not host receipt.
 
 // runtime is in microseconds (overkill), sleeptime is in milliseconds (overkill but less)
 
@@ -729,33 +796,20 @@ static bool hid_type_has_rssi_slot(uint8_t type)
 	return hid_type_byte1_is_tracker_id(type);
 }
 
-void hid_write_packet_n(const uint8_t *data, uint8_t rssi)
+static bool hid_push_packet(const uint8_t data[16], uint32_t generation)
 {
-	uint8_t pkt[16];
-
-	// Drop packets with all-zero quaternion (type 1 and 4: quat in bytes 2-9).
-	if (data[0] == 1 || data[0] == 4) {
-		const uint16_t *q = (const uint16_t *)&data[2];
-		if (q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 0) {
-			return;
-		}
+	if (hid_fifo_try_push(data, hid_fifo_is_priority(data[0]), generation)) {
+		/* Schedule, not reschedule: continuous producers cannot postpone TX. */
+		k_work_schedule(&report_send, REPORT_PERIOD);
+		return true;
 	}
+	return false;
+}
 
-	memcpy(pkt, data, sizeof(pkt));
-	if (hid_type_has_rssi_slot(data[0])) {
-		uint8_t tracker_id = data[1];
-		if (tracker_id < MAX_TRACKERS) {
-			pkt[15] = rssi_smooth_update(tracker_id, (int8_t)rssi);
-		} else {
-			pkt[15] = rssi;
-		}
-	}
-
-	if (hid_fifo_try_push(pkt, hid_fifo_is_priority(data[0]))) {
-		return;
-	}
-
-	/* Count only — LOG from hid_dropped_reports_logging thread, never EVENT IRQ. */
+/* Count only; producers may run in the radio IRQ. */
+void hid_note_dropped(const uint8_t *data)
+{
+	unsigned key = irq_lock();
 	total_dropped_reports++;
 	dropped_reports++;
 	if (dropped_reports > max_dropped_reports) {
@@ -768,4 +822,68 @@ void hid_write_packet_n(const uint8_t *data, uint8_t rssi)
 			total_tracker_drops[tracker_id]++;
 		}
 	}
+	irq_unlock(key);
+}
+
+static bool hid_enqueue_packet(const uint8_t data[16], uint32_t generation)
+{
+	if (hid_push_packet(data, generation)) {
+		return true;
+	}
+	hid_note_dropped(data);
+	return false;
+}
+
+bool hid_write_tracker_event(const uint8_t record[16], uint32_t generation)
+{
+	if (generation == 0) {
+		return false;
+	}
+	/* Type 251 already has priority and no RSSI slot: preserve all 16 bytes. */
+	return hid_enqueue_packet(record, generation);
+}
+
+static bool hid_write_packet_n_internal(const uint8_t *data, uint8_t rssi, bool retain_on_full)
+{
+	if (hid_packet_is_filtered(data)) {
+		/* A deferred writer should move on from a filtered record. */
+		return retain_on_full;
+	}
+
+	uint8_t pkt[16];
+	/* A refused report must not move the RSSI shown on later reports. */
+	unsigned key = irq_lock();
+	uint8_t id = data[1];
+	struct rssi_ema_state previous = {0};
+	if (id < MAX_TRACKERS) {
+		previous = rssi_states[id];
+	}
+
+	memcpy(pkt, data, sizeof(pkt));
+	if (hid_type_has_rssi_slot(data[0])) {
+		uint8_t tracker_id = data[1];
+		if (tracker_id < MAX_TRACKERS) {
+			pkt[15] = rssi_smooth_update(tracker_id, (int8_t)rssi);
+		} else {
+			pkt[15] = rssi;
+		}
+	}
+
+	bool admitted = retain_on_full ? hid_push_packet(pkt, 0) : hid_enqueue_packet(pkt, 0);
+	if (!admitted && id < MAX_TRACKERS) {
+		rssi_states[id] = previous;
+	}
+	irq_unlock(key);
+	return admitted;
+}
+#if defined(CONFIG_RELAY)
+bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
+{
+	return hid_write_packet_n_internal(data, rssi, true);
+}
+#endif
+
+bool hid_write_packet_n(const uint8_t *data, uint8_t rssi)
+{
+	return hid_write_packet_n_internal(data, rssi, false);
 }

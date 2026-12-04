@@ -9,42 +9,48 @@
  */
 
 #include "receiver_ota.h"
+#include "receiver_ota_copy.h"
 #include "esb_ota.h"
+#include "connection/esb.h"
 #include "hid.h"
 #include "build_defines.h"
+#include "ota_workspace.h"
 #include "thread_priority.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/flash.h>
+#include <zephyr/storage/flash_map.h>
 #include <zephyr/sys/crc.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/logging/log.h>
 #if defined(CONFIG_BOOTLOADER_MCUBOOT) && DT_NODE_EXISTS(DT_NODELABEL(slot1_partition))
 #include <zephyr/dfu/mcuboot.h>
-#include <zephyr/storage/flash_map.h>
 #define RCV_OTA_USE_MCUBOOT 1
 #else
 #define RCV_OTA_USE_MCUBOOT 0
 #endif
-#include <hal/nrf_nvmc.h>
+#include <hal/nrf_acl.h>
+#if CONFIG_RECEIVER_OTA_RAM_ENGINE
+#include "receiver_ota_ram.h"
+#include <zephyr/logging/log_ctrl.h>
+#include <zephyr/usb/usb_ch9.h>
+#include <zephyr/usb/usbd.h>
+#include <nrfx.h>
+#endif
 #include <string.h>
 
 LOG_MODULE_REGISTER(receiver_ota, LOG_LEVEL_INF);
 
 /* ── Flash configuration ─────────────────────────────────────────── */
 
-#ifndef CONFIG_FLASH_LOAD_OFFSET
-#define CONFIG_FLASH_LOAD_OFFSET 0x1000
-#endif
-
 /* MBR occupies 0x0-0x1000 and must not be overwritten via OTA */
-#define RCV_OTA_FLASH_BASE      MAX(CONFIG_FLASH_LOAD_OFFSET, 0x1000)
-#define RCV_OTA_FLASH_PAGE_SIZE  4096
+#define RCV_OTA_FLASH_BASE      MAX(PARTITION_NODE_OFFSET(DT_CHOSEN(zephyr_code_partition)), 0x1000)
 
 /*
  * App partition end address (before NVS storage).
- * These match the fixed-partition layouts.
+ * These preserve the existing partition layout limits.
  */
 #if defined(CONFIG_BOOTLOADER_MCUBOOT)
 #define RCV_OTA_FLASH_END        0
@@ -62,6 +68,9 @@ LOG_MODULE_REGISTER(receiver_ota, LOG_LEVEL_INF);
 /* Max image size: half of app region (staging needs the other half) */
 #if defined(CONFIG_BOOTLOADER_MCUBOOT)
 #define RCV_OTA_MAX_IMAGE_SIZE   0
+#elif CONFIG_RECEIVER_OTA_RAM_ENGINE
+/* In-place writes: the whole application region */
+#define RCV_OTA_MAX_IMAGE_SIZE   (RCV_OTA_FLASH_END - RCV_OTA_FLASH_BASE)
 #else
 #define RCV_OTA_MAX_IMAGE_SIZE   ((RCV_OTA_FLASH_END - RCV_OTA_FLASH_BASE) / 2)
 #endif
@@ -73,28 +82,19 @@ LOG_MODULE_REGISTER(receiver_ota, LOG_LEVEL_INF);
 #define RCV_BOARD_TARGET_STRING CONFIG_BOARD_TARGET
 #endif
 
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 /* ── Flash writer thread ─────────────────────────────────────────── */
 
 /*
- * Flash erase takes ~85ms per page, blocking the caller. We use a
- * dedicated thread + double-buffering so that the HID work-queue
- * callback only performs fast memcpy into the page buffer and is never
- * blocked by flash operations.  This keeps the USB stack responsive.
+ * Flash erase takes ~85ms per page, blocking the caller. A dedicated writer
+ * and two page slots let HID intake proceed while flash operations run.
+ * Intake waits up to 5 seconds when its next slot is still in use.
  */
 
 #define RCV_OTA_WRITER_STACK_SIZE  4096
 
 K_THREAD_STACK_DEFINE(rcv_ota_writer_stack, RCV_OTA_WRITER_STACK_SIZE);
 static struct k_thread rcv_ota_writer_thread;
-
-/* Double-buffered page write request */
-struct page_write_req {
-	uint8_t data[RCV_OTA_FLASH_PAGE_SIZE];
-	uint32_t addr;
-	uint16_t len;
-};
-
-static struct page_write_req page_write_reqs[2];
 
 /* Per-slot semaphores: ensure a slot's data is not overwritten while
  * the writer thread is still flash-writing from it. */
@@ -110,41 +110,29 @@ static struct k_sem *slot_sems[2] = { &slot_sem_0, &slot_sem_1 };
 #define WRITER_CMD_ACTIVATE 0xFE
 #define WRITER_CMD_SHUTDOWN 0xFF
 
-K_MSGQ_DEFINE(page_write_msgq, sizeof(uint8_t), 4, 1);
+static char __noinit __aligned(1) _k_fifo_buf_page_write_msgq[4 * sizeof(uint8_t)];
+static STRUCT_SECTION_ITERABLE(k_msgq, page_write_msgq) =
+	Z_MSGQ_INITIALIZER(page_write_msgq, _k_fifo_buf_page_write_msgq, sizeof(uint8_t), 4);
 
-static volatile bool writer_error;
-static volatile bool writer_running;
+static atomic_t writer_error;
+static atomic_t writer_stop_requested;
+/* HID command thread owns this flag. It remains set after natural exit or a
+ * stop timeout, until join proves the thread and stack can be reused. */
+static bool writer_created;
+#endif /* !CONFIG_RECEIVER_OTA_RAM_ENGINE */
 
 /* ── Bootloader settings (Adafruit UF2 bootloader) ───────────────── */
 
-#define BANK_VALID_APP      0x01
-#define BANK_INVALID_APP    0xFF
+#if (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER) && !CONFIG_BOOTLOADER_MCUBOOT
+#define RCV_OTA_NEEDS_BL_SETTINGS 1
+#else
+#define RCV_OTA_NEEDS_BL_SETTINGS 0
+#endif
 
-struct bootloader_settings {
-	uint16_t bank_0;
-	uint16_t bank_0_crc;
-	uint16_t bank_1;
-	uint16_t padding;
-	uint32_t bank_0_size;
-	uint32_t sd_image_size;
-	uint32_t bl_image_size;
-	uint32_t app_image_size;
-	uint32_t sd_image_start;
-} __attribute__((packed));
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE && RCV_OTA_NEEDS_BL_SETTINGS
 
-/* ── CRC helpers ─────────────────────────────────────────────────── */
-
-static inline uint8_t rcv_ota_crc8(const uint8_t *data, size_t len)
-{
-	uint8_t crc = 0;
-	for (size_t i = 0; i < len; i++) {
-		crc ^= data[i];
-		for (int j = 0; j < 8; j++) {
-			crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1);
-		}
-	}
-	return crc;
-}
+static uint16_t prepared_app_crc16;
+#endif
 
 /* ── OTA State ───────────────────────────────────────────────────── */
 
@@ -153,6 +141,8 @@ enum rcv_ota_state {
 	RCV_OTA_READY,
 	RCV_OTA_RECEIVING,
 	RCV_OTA_VERIFYING,
+	RCV_OTA_VERIFIED,
+	RCV_OTA_ACTIVATE_PENDING,
 	RCV_OTA_ACTIVATING,
 	RCV_OTA_COMPLETE,
 	RCV_OTA_ERROR,
@@ -171,37 +161,39 @@ static struct {
 	uint32_t staging_base;
 	uint32_t target_flash_base;     /* Destination base address for the new firmware */
 
-	/* Double-buffered page accumulation */
-	uint8_t  page_buf[RCV_OTA_FLASH_PAGE_SIZE];
+	/* At handler boundaries a positive offset means the producer owns the slot. */
 	uint16_t page_buf_offset;
 	uint32_t page_buf_flash_addr;
-	uint8_t  next_write_slot;  /* 0 or 1 — which page_write_reqs slot to use */
+	uint8_t  next_write_slot;
 
 	/* Status throttle */
 	int64_t  last_status_time;
 } rcv_ota;
 
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 static const struct device *flash_dev;
-
-/* Prepared bootloader settings */
-static struct bootloader_settings prepared_bl_settings;
-static bool bl_settings_prepared;
+#endif
 
 /* ── Forward declarations ────────────────────────────────────────── */
 
+static void rcv_ota_send_status_code(uint8_t status_code);
 static void rcv_ota_send_status(void);
 static void rcv_ota_send_fw_info(void);
 static void rcv_ota_handle_begin(const uint8_t *data, size_t len);
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 static void rcv_ota_handle_data(const uint8_t *data, size_t len);
 static void rcv_ota_handle_verify(void);
 static void rcv_ota_handle_activate(void);
 static void rcv_ota_handle_abort(void);
 static int  rcv_ota_flush_page_buf(void);
 static void rcv_ota_start_writer(void);
-static void rcv_ota_stop_writer(void);
+static int rcv_ota_stop_writer(void);
 static void rcv_ota_do_verify(void);
 static void rcv_ota_do_activate(void);
-static void rcv_ota_activate_and_reset(void);
+#else
+static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
+				     uint32_t flash_base);
+#endif
 
 /* ── Public API ──────────────────────────────────────────────────── */
 
@@ -218,6 +210,7 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 
 	uint8_t report_type = data[0];
 
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 	/* Initialize flash device on first use */
 	if (!flash_dev) {
 		flash_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_flash_controller));
@@ -227,13 +220,40 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 		}
 	}
 
+	/* A timed-out stop still owns the old session. Only retirement retries
+	 * and read-only queries are allowed until the writer has been joined. */
+	if (atomic_get(&writer_stop_requested) &&
+	    report_type != HID_OTA_BEGIN && report_type != HID_OTA_ABORT &&
+	    report_type != HID_OTA_QUERY_INFO) {
+		rcv_ota_send_status();
+		return;
+	}
+#endif
+
 	switch (report_type) {
 	case HID_OTA_QUERY_INFO:
 		rcv_ota_send_fw_info();
 		break;
-	case HID_OTA_BEGIN:
+	case HID_OTA_BEGIN: {
+		bool acquired_radio = !receiver_ota_is_active();
+		if (acquired_radio && esb_radio_self_ota_begin()) {
+			LOG_WRN("Receiver OTA BEGIN deferred: radio operation busy");
+			rcv_ota_send_status();
+			break;
+		}
+		esb_auto_loss_invalidate();
 		rcv_ota_handle_begin(data, len);
+#if CONFIG_RECEIVER_OTA_RAM_ENGINE
+		/* Returning here means BEGIN was refused before takeover; do not leave
+		 * receiver_ota_is_active() wedged in ERROR for subsequent operations. */
+		rcv_ota.state = RCV_OTA_IDLE;
+#endif
+		if (acquired_radio) {
+			esb_radio_operation_end();
+		}
 		break;
+	}
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 	case HID_OTA_DATA:
 		rcv_ota_handle_data(data, len);
 		break;
@@ -246,6 +266,15 @@ void receiver_ota_process_hid(const uint8_t *data, size_t len)
 	case HID_OTA_ABORT:
 		rcv_ota_handle_abort();
 		break;
+#else
+	case HID_OTA_DATA:
+	case HID_OTA_VERIFY:
+	case HID_OTA_ACTIVATE:
+		break;
+	case HID_OTA_ABORT:
+		memset(&rcv_ota, 0, sizeof(rcv_ota));
+		break;
+#endif
 	default:
 		LOG_WRN("RCV OTA: unknown report type 0x%02X", report_type);
 		break;
@@ -301,23 +330,9 @@ static void rcv_ota_send_fw_info(void)
 	sys_put_be16((uint16_t)((RCV_OTA_USE_MCUBOOT ? 0 : RCV_OTA_FLASH_BASE) >> 12),
 		     &info[63]);
 
-	info[65] = rcv_ota_crc8(info, 65);
+	info[65] = crc8_ccitt(0, info, 65);
 
-	/* Send as 6 chunked HID sub-reports (same as tracker FW_INFO relay) */
-	for (int chunk = 0; chunk < 6; chunk++) {
-		uint8_t hid_report[16] = {0};
-		hid_report[0] = HID_OTA_FW_INFO;
-		hid_report[1] = RECEIVER_OTA_ID;
-		hid_report[2] = chunk;
-		size_t offset = 2 + chunk * 13;
-		size_t copy_len = (offset < sizeof(info)) ?
-			MIN(13, sizeof(info) - offset) : 0;
-		if (copy_len > 0) {
-			memcpy(&hid_report[3], &info[offset], copy_len);
-		}
-		hid_write_packet_n(hid_report, 0);
-		k_msleep(2);
-	}
+	ota_send_fw_info(info, sizeof(info));
 }
 
 /* ── STATUS ──────────────────────────────────────────────────────── */
@@ -329,14 +344,25 @@ static void rcv_ota_send_status(void)
 	case RCV_OTA_IDLE:       status_code = OTA_STATUS_IDLE; break;
 	case RCV_OTA_READY:      status_code = OTA_STATUS_READY; break;
 	case RCV_OTA_RECEIVING:  status_code = OTA_STATUS_RECEIVING; break;
-	case RCV_OTA_VERIFYING:  status_code = rcv_ota.error_code ?
-		rcv_ota.error_code : OTA_STATUS_RECEIVING; break;
+	case RCV_OTA_VERIFYING:  status_code = OTA_STATUS_RECEIVING; break;
+	case RCV_OTA_VERIFIED:   status_code = OTA_STATUS_VERIFY_OK; break;
+	case RCV_OTA_ACTIVATE_PENDING: status_code = OTA_STATUS_RECEIVING; break;
 	case RCV_OTA_ACTIVATING: status_code = OTA_STATUS_ACTIVATING; break;
 	case RCV_OTA_COMPLETE:   status_code = OTA_STATUS_COMPLETE; break;
 	case RCV_OTA_ERROR:      status_code = rcv_ota.error_code; break;
 	default:                 status_code = OTA_STATUS_ERROR; break;
 	}
 
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
+	if (atomic_get(&writer_stop_requested)) {
+		status_code = OTA_STATUS_TIMEOUT;
+	}
+#endif
+	rcv_ota_send_status_code(status_code);
+}
+
+static void rcv_ota_send_status_code(uint8_t status_code)
+{
 	uint8_t hid_report[16] = {0};
 	hid_report[0] = HID_OTA_STATUS;
 	hid_report[1] = RECEIVER_OTA_ID;
@@ -346,10 +372,42 @@ static void rcv_ota_send_status(void)
 	/* hid_report[9] = ring_count (0 for receiver self-OTA, no ring buffer) */
 
 	hid_write_packet_n(hid_report, 0);
-	rcv_ota.last_status_time = k_uptime_get();
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
+	if (!atomic_get(&writer_stop_requested)) {
+		rcv_ota.last_status_time = k_uptime_get();
+	}
+#endif
 }
 
 /* ── BEGIN ────────────────────────────────────────────────────────── */
+
+#if !RCV_OTA_USE_MCUBOOT
+static bool rcv_ota_range_acl_protected(uint32_t start, uint32_t size, uint32_t access)
+{
+	uint32_t end = start + size;
+
+	for (uint32_t i = 0; i < ARRAY_SIZE(NRF_ACL->ACL); i++) {
+		uint32_t r_start = NRF_ACL->ACL[i].ADDR;
+		uint32_t r_size = NRF_ACL->ACL[i].SIZE;
+		uint32_t r_perm = NRF_ACL->ACL[i].PERM;
+
+		if (r_size == 0u || !(r_perm & access)) {
+			continue;
+		}
+		uint32_t r_end = r_start + r_size;
+
+		if (r_end < r_start) {
+			r_end = UINT32_MAX;
+		}
+		if (start < r_end && r_start < end) {
+			LOG_ERR("RCV OTA: ACL[%u] blocks required access to 0x%08X..0x%08X",
+				i, r_start, r_end);
+			return true;
+		}
+	}
+	return false;
+}
+#endif
 
 static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 {
@@ -361,7 +419,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	/* nRF5 OpenDFU bootloader sets ACL write-protection on the app region,
 	 * preventing in-place flash copy.  Reject receiver self-OTA early. */
 #if CONFIG_BOARD_HAS_NRF5_BOOTLOADER && !CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT
-	LOG_ERR("RCV OTA: self-update blocked — nRF5 OpenDFU bootloader ACL "
+	LOG_ERR("RCV OTA: self-update blocked - nRF5 OpenDFU bootloader ACL "
 		"write-protects app region. Use DFU/SWD to update this receiver.");
 	rcv_ota.state = RCV_OTA_ERROR;
 	rcv_ota.error_code = OTA_STATUS_ERROR;
@@ -377,13 +435,22 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	return;
 #endif
 
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 	/* Reject duplicate if already in progress */
 	if (rcv_ota.state != RCV_OTA_IDLE && rcv_ota.state != RCV_OTA_ERROR &&
-	    rcv_ota.state != RCV_OTA_COMPLETE) {
+	    rcv_ota.state != RCV_OTA_COMPLETE && !atomic_get(&writer_stop_requested)) {
 		LOG_WRN("RCV OTA BEGIN: session active (state=%d), sending status", rcv_ota.state);
 		rcv_ota_send_status();
 		return;
 	}
+
+	/* Retire the old owner before even validation can change session state,
+	 * and before resetting buffers or erasing MCUboot staging flash. */
+	if (rcv_ota_stop_writer()) {
+		rcv_ota_send_status();
+		return;
+	}
+#endif
 
 	/* Parse parameters (same format as tracker BEGIN) */
 	uint32_t image_size = sys_get_le32(&data[2]);
@@ -417,11 +484,11 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 		return;
 	}
 	const struct flash_area *secondary;
-	int area_err = flash_area_open(FIXED_PARTITION_ID(slot1_partition), &secondary);
+	int area_err = flash_area_open(PARTITION_ID(slot1_partition), &secondary);
 	size_t image_offset = area_err ? 0 :
-		boot_get_image_start_offset(FIXED_PARTITION_ID(slot1_partition));
+		boot_get_image_start_offset(PARTITION_ID(slot1_partition));
 	ssize_t trailer_offset = area_err ? area_err :
-		boot_get_area_trailer_status_offset(FIXED_PARTITION_ID(slot1_partition));
+		boot_get_area_trailer_status_offset(PARTITION_ID(slot1_partition));
 	uint32_t mcuboot_capacity = trailer_offset < 0 || (size_t)trailer_offset <= image_offset ?
 		0 : (uint32_t)trailer_offset - image_offset;
 	if (area_err || trailer_offset < 0 || (size_t)trailer_offset <= image_offset ||
@@ -480,7 +547,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	}
 #endif
 	if (flash_base != 0 && flash_base > RCV_OTA_FLASH_BASE) {
-		LOG_ERR("RCV OTA: flash base 0x%X > running base 0x%X — "
+		LOG_ERR("RCV OTA: flash base 0x%X > running base 0x%X - "
 			"target firmware requires SoftDevice not present",
 			flash_base, RCV_OTA_FLASH_BASE);
 		rcv_ota.state = RCV_OTA_ERROR;
@@ -497,15 +564,22 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 		return;
 	}
 
+#if CONFIG_RECEIVER_OTA_RAM_ENGINE
+	/* Only returns when the session is refused before taking over. */
+	rcv_ota_enter_ram_engine(image_size, image_crc32, flash_base);
+	return;
+#else
 	/* Calculate staging area (page-aligned, at end of app partition) */
+	uint32_t target_flash_base = RCV_OTA_USE_MCUBOOT ? 0 :
+		(flash_base != 0 ? flash_base : RCV_OTA_FLASH_BASE);
 #if RCV_OTA_USE_MCUBOOT
-	uint32_t staging_base = secondary->fa_off + image_offset;
+	uint32_t secondary_base = secondary->fa_off;
+	uint32_t staging_base = secondary_base + image_offset;
 	uint32_t secondary_size = secondary->fa_size;
 	flash_area_close(secondary);
 #else
-	uint32_t image_pages = (image_size + RCV_OTA_FLASH_PAGE_SIZE - 1) / RCV_OTA_FLASH_PAGE_SIZE;
-	uint32_t staging_base = RCV_OTA_FLASH_END - (image_pages * RCV_OTA_FLASH_PAGE_SIZE);
-	staging_base &= ~(RCV_OTA_FLASH_PAGE_SIZE - 1);
+	uint32_t aligned_size = ROUND_UP(image_size, RCV_OTA_FLASH_PAGE_SIZE);
+	uint32_t staging_base = RCV_OTA_FLASH_END - aligned_size;
 
 	/* Verify staging doesn't overlap running firmware (or final image region) */
 	extern char _flash_used[];
@@ -518,7 +592,24 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 		rcv_ota_send_status();
 		return;
 	}
+
+	/* The copier compares both ranges; the writer and copier also erase whole pages. */
+	const uint32_t access = ACL_ACL_PERM_READ_Msk | ACL_ACL_PERM_WRITE_Msk;
+	if (rcv_ota_range_acl_protected(target_flash_base, aligned_size, access) ||
+	    rcv_ota_range_acl_protected(staging_base, aligned_size, access) ||
+	    (RCV_OTA_NEEDS_BL_SETTINGS &&
+	     rcv_ota_range_acl_protected(RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+					RCV_OTA_FLASH_PAGE_SIZE, access))) {
+		rcv_ota.state = RCV_OTA_IDLE;
+		rcv_ota_send_status_code(OTA_STATUS_FLASH_ERROR);
+		return;
+	}
 #endif
+
+	if (esb_ota_stop_collection()) {
+		rcv_ota_send_status_code(OTA_STATUS_TIMEOUT);
+		return;
+	}
 
 	/* Initialize state */
 	memset(&rcv_ota, 0, sizeof(rcv_ota));
@@ -527,10 +618,8 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	rcv_ota.total_packets = total_packets;
 	rcv_ota.staging_base = staging_base;
 	rcv_ota.page_buf_flash_addr = staging_base;
-	rcv_ota.target_flash_base = RCV_OTA_USE_MCUBOOT ? 0 :
-		((flash_base != 0) ? flash_base : RCV_OTA_FLASH_BASE);
+	rcv_ota.target_flash_base = target_flash_base;
 	rcv_ota.state = RCV_OTA_READY;
-	memset(rcv_ota.page_buf, 0xFF, sizeof(rcv_ota.page_buf));
 
 #if !RCV_OTA_USE_MCUBOOT
 	if (rcv_ota.target_flash_base != RCV_OTA_FLASH_BASE) {
@@ -540,7 +629,7 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 #endif
 
 #if RCV_OTA_USE_MCUBOOT
-	int erase_err = flash_flatten(flash_dev, staging_base, secondary_size);
+	int erase_err = flash_flatten(flash_dev, secondary_base, secondary_size);
 	if (erase_err) {
 		LOG_ERR("RCV OTA: failed to erase MCUboot secondary slot: %d", erase_err);
 		rcv_ota.state = RCV_OTA_ERROR;
@@ -550,17 +639,18 @@ static void rcv_ota_handle_begin(const uint8_t *data, size_t len)
 	}
 	LOG_INF("RCV OTA: MCUboot update image at 0x%05X", staging_base);
 #else
-	LOG_INF("RCV OTA: staging at 0x%05X (%u pages)", staging_base, image_pages);
+	LOG_INF("RCV OTA: staging at 0x%05X (%u pages)",
+		staging_base, aligned_size / RCV_OTA_FLASH_PAGE_SIZE);
 #endif
-
-	bl_settings_prepared = false;
 
 	/* Start background flash writer thread */
 	rcv_ota_start_writer();
 
 	rcv_ota_send_status();
+#endif /* CONFIG_RECEIVER_OTA_RAM_ENGINE */
 }
 
+#if !CONFIG_RECEIVER_OTA_RAM_ENGINE
 /* ── DATA ────────────────────────────────────────────────────────── */
 
 static void rcv_ota_handle_data(const uint8_t *data, size_t len)
@@ -570,7 +660,7 @@ static void rcv_ota_handle_data(const uint8_t *data, size_t len)
 	}
 
 	/* Check for background writer errors */
-	if (writer_error) {
+	if (atomic_get(&writer_error)) {
 		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
 		rcv_ota_send_status();
@@ -582,10 +672,6 @@ static void rcv_ota_handle_data(const uint8_t *data, size_t len)
 	}
 
 	uint16_t seq = sys_get_be16(&data[2]);
-	size_t payload_len = len - 4;
-	if (payload_len > OTA_DATA_MAX_PAYLOAD) {
-		payload_len = OTA_DATA_MAX_PAYLOAD;
-	}
 
 	/* Calculate expected payload for this seq */
 	uint32_t offset = (uint32_t)seq * OTA_DATA_MAX_PAYLOAD;
@@ -593,10 +679,7 @@ static void rcv_ota_handle_data(const uint8_t *data, size_t len)
 		LOG_WRN("RCV OTA: seq %u beyond image end", seq);
 		return;
 	}
-	uint32_t remaining = rcv_ota.image_size - offset;
-	if (payload_len > remaining) {
-		payload_len = remaining;
-	}
+	size_t payload_len = MIN(OTA_DATA_MAX_PAYLOAD, rcv_ota.image_size - offset);
 
 	/* Sequence check */
 	if (seq != rcv_ota.next_expected_seq) {
@@ -608,6 +691,9 @@ static void rcv_ota_handle_data(const uint8_t *data, size_t len)
 		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_SEQ_ERROR;
 		rcv_ota_send_status();
+		return;
+	}
+	if (len - 4 < payload_len) {
 		return;
 	}
 
@@ -640,8 +726,18 @@ static void rcv_ota_handle_data(const uint8_t *data, size_t len)
 	while (copied < payload_len) {
 		size_t space = RCV_OTA_FLASH_PAGE_SIZE - rcv_ota.page_buf_offset;
 		size_t chunk = MIN(space, payload_len - copied);
+		uint8_t slot = rcv_ota.next_write_slot;
 
-		memcpy(&rcv_ota.page_buf[rcv_ota.page_buf_offset], &payload[copied], chunk);
+		if (rcv_ota.page_buf_offset == 0 &&
+		    k_sem_take(slot_sems[slot], K_MSEC(5000)) != 0) {
+			LOG_ERR("RCV OTA: slot %u busy (timeout)", slot);
+			rcv_ota.state = RCV_OTA_ERROR;
+			rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+			rcv_ota_send_status();
+			return;
+		}
+
+		memcpy(&ota_workspace.pages[slot].data[rcv_ota.page_buf_offset], &payload[copied], chunk);
 		rcv_ota.page_buf_offset += chunk;
 		copied += chunk;
 
@@ -700,7 +796,11 @@ static void rcv_ota_handle_verify(void)
 
 	/* Submit verify command to writer thread (processed after all pages) */
 	uint8_t cmd = WRITER_CMD_VERIFY;
-	k_msgq_put(&page_write_msgq, &cmd, K_MSEC(5000));
+	if (k_msgq_put(&page_write_msgq, &cmd, K_MSEC(5000)) != 0) {
+		rcv_ota.state = RCV_OTA_ERROR;
+		rcv_ota.error_code = OTA_STATUS_ERROR;
+		rcv_ota_send_status();
+	}
 	/* Writer thread will send STATUS when done */
 }
 
@@ -708,20 +808,23 @@ static void rcv_ota_handle_verify(void)
 
 static void rcv_ota_handle_activate(void)
 {
-	if (rcv_ota.error_code != OTA_STATUS_VERIFY_OK) {
+	if (rcv_ota.state != RCV_OTA_VERIFIED) {
 		LOG_ERR("RCV OTA: cannot activate without verify OK");
 		rcv_ota_send_status();
 		return;
 	}
 
 	LOG_WRN("RCV OTA: activate requested");
-	rcv_ota.state = RCV_OTA_ACTIVATING;
-	rcv_ota_send_status();
+	rcv_ota.state = RCV_OTA_ACTIVATE_PENDING;
 
 	/* Submit activate command to writer thread */
 	uint8_t cmd = WRITER_CMD_ACTIVATE;
-	k_msgq_put(&page_write_msgq, &cmd, K_MSEC(5000));
-	/* Writer thread will do CRC16 + flash copy + reset */
+	if (k_msgq_put(&page_write_msgq, &cmd, K_MSEC(5000)) != 0) {
+		rcv_ota.state = RCV_OTA_ERROR;
+		rcv_ota.error_code = OTA_STATUS_ERROR;
+		rcv_ota_send_status();
+	}
+	/* Writer thread will activate the verified image and reset. */
 }
 
 /* ── ABORT ────────────────────────────────────────────────────────── */
@@ -729,11 +832,11 @@ static void rcv_ota_handle_activate(void)
 static void rcv_ota_handle_abort(void)
 {
 	LOG_INF("RCV OTA: session aborted");
-	if (writer_running) {
-		rcv_ota_stop_writer();
+	if (rcv_ota_stop_writer()) {
+		rcv_ota_send_status();
+		return;
 	}
 	memset(&rcv_ota, 0, sizeof(rcv_ota));
-	bl_settings_prepared = false;
 }
 
 /* ── Flash helpers ───────────────────────────────────────────────── */
@@ -743,10 +846,10 @@ static void rcv_ota_writer_fn(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
 
-	while (writer_running) {
+	while (!atomic_get(&writer_stop_requested)) {
 		uint8_t cmd;
 		int ret = k_msgq_get(&page_write_msgq, &cmd, K_FOREVER);
-		if (ret != 0 || !writer_running) {
+		if (ret != 0 || atomic_get(&writer_stop_requested)) {
 			break;
 		}
 
@@ -761,7 +864,7 @@ static void rcv_ota_writer_fn(void *p1, void *p2, void *p3)
 
 		if (cmd == WRITER_CMD_ACTIVATE) {
 			rcv_ota_do_activate();
-			/* Never returns */
+			/* Activation errors can return; the creator must still join us. */
 			break;
 		}
 
@@ -771,7 +874,7 @@ static void rcv_ota_writer_fn(void *p1, void *p2, void *p3)
 			continue;
 		}
 
-		struct page_write_req *req = &page_write_reqs[cmd];
+		struct page_write_req *req = &ota_workspace.pages[cmd];
 		uint32_t addr = req->addr;
 		int err;
 
@@ -779,7 +882,7 @@ static void rcv_ota_writer_fn(void *p1, void *p2, void *p3)
 		err = flash_erase(flash_dev, addr, RCV_OTA_FLASH_PAGE_SIZE);
 		if (err) {
 			LOG_ERR("RCV OTA: flash erase failed at 0x%05X (err %d)", addr, err);
-			writer_error = true;
+			atomic_set(&writer_error, 1);
 			k_sem_give(slot_sems[cmd]);
 			continue;
 		}
@@ -789,27 +892,24 @@ static void rcv_ota_writer_fn(void *p1, void *p2, void *p3)
 		err = flash_write(flash_dev, addr, req->data, req->len);
 		if (err) {
 			LOG_ERR("RCV OTA: flash write failed at 0x%05X (err %d)", addr, err);
-			writer_error = true;
+			atomic_set(&writer_error, 1);
 			k_sem_give(slot_sems[cmd]);
 			continue;
 		}
 
-		/* Release slot so it can be reused */
-		k_sem_give(slot_sems[cmd]);
-
 		LOG_DBG("RCV OTA: wrote %u bytes to flash 0x%05X", req->len, addr);
+
+		/* Release slot only after the final access to its request. */
+		k_sem_give(slot_sems[cmd]);
 	}
 }
 
 static void rcv_ota_start_writer(void)
 {
-	/* BEGIN after ERROR/COMPLETE must not double-create on the same stack. */
-	if (writer_running) {
-		rcv_ota_stop_writer();
-	}
-
-	writer_error = false;
-	writer_running = true;
+	/* BEGIN has already joined the old thread before changing its session. */
+	__ASSERT_NO_MSG(!writer_created);
+	atomic_clear(&writer_error);
+	atomic_clear(&writer_stop_requested);
 	k_msgq_purge(&page_write_msgq);
 	/* Reset slot semaphores to available */
 	k_sem_reset(&slot_sem_0);
@@ -817,6 +917,7 @@ static void rcv_ota_start_writer(void)
 	k_sem_reset(&slot_sem_1);
 	k_sem_give(&slot_sem_1);
 
+	writer_created = true;
 	k_thread_create(&rcv_ota_writer_thread, rcv_ota_writer_stack,
 			RCV_OTA_WRITER_STACK_SIZE,
 			rcv_ota_writer_fn, NULL, NULL, NULL,
@@ -824,13 +925,32 @@ static void rcv_ota_start_writer(void)
 	k_thread_name_set(&rcv_ota_writer_thread, "ota_writer");
 }
 
-static void rcv_ota_stop_writer(void)
+static int rcv_ota_stop_writer(void)
 {
-	writer_running = false;
-	/* Send shutdown command to unblock writer thread */
+	if (!writer_created) {
+		return 0;
+	}
+
+	atomic_set(&writer_stop_requested, 1);
+	/* Wake an idle writer. A full queue already guarantees a wakeup. An
+	 * admitted flash operation finishes normally before the thread exits. */
 	uint8_t cmd = WRITER_CMD_SHUTDOWN;
 	k_msgq_put(&page_write_msgq, &cmd, K_NO_WAIT);
-	k_thread_join(&rcv_ota_writer_thread, K_MSEC(5000));
+	int err = k_thread_join(&rcv_ota_writer_thread, K_MSEC(5000));
+	if (err) {
+		LOG_ERR("RCV OTA: writer stop failed (%d); session retained", err);
+		return err;
+	}
+
+	/* An unsubmitted page remains producer-owned until the writer is joined. */
+	if (rcv_ota.page_buf_offset > 0) {
+		k_sem_give(slot_sems[rcv_ota.next_write_slot]);
+		rcv_ota.page_buf_offset = 0;
+	}
+
+	writer_created = false;
+	atomic_clear(&writer_stop_requested);
+	return 0;
 }
 
 /*
@@ -841,7 +961,7 @@ static void rcv_ota_do_verify(void)
 {
 	LOG_INF("RCV OTA: verifying CRC32...");
 
-	if (writer_error) {
+	if (atomic_get(&writer_error)) {
 		LOG_ERR("RCV OTA: flash writer had errors, skipping verify");
 		rcv_ota.state = RCV_OTA_ERROR;
 		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
@@ -849,8 +969,11 @@ static void rcv_ota_do_verify(void)
 		return;
 	}
 
-	/* Compute CRC32 over staging area */
+	/* Both checksums cover the same staged image bytes. */
 	uint32_t crc = 0;
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	uint16_t crc16 = 0xFFFF;
+#endif
 	uint8_t buf[256];
 	uint32_t addr = rcv_ota.staging_base;
 	uint32_t remaining = rcv_ota.image_size;
@@ -866,6 +989,16 @@ static void rcv_ota_do_verify(void)
 			return;
 		}
 		crc = crc32_ieee_update(crc, buf, chunk);
+#if RCV_OTA_NEEDS_BL_SETTINGS
+		/* Nordic SDK CRC-16 used by the nRF5 and Adafruit UF2 bootloaders. */
+		for (size_t i = 0; i < chunk; i++) {
+			crc16 = (uint8_t)(crc16 >> 8) | (crc16 << 8);
+			crc16 ^= buf[i];
+			crc16 ^= (uint8_t)(crc16 & 0xFF) >> 4;
+			crc16 ^= (crc16 << 8) << 4;
+			crc16 ^= ((crc16 & 0xFF) << 4) << 1;
+		}
+#endif
 		addr += chunk;
 		remaining -= chunk;
 	}
@@ -879,18 +1012,43 @@ static void rcv_ota_do_verify(void)
 		return;
 	}
 
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	prepared_app_crc16 = crc16;
+	LOG_INF("RCV OTA: bootloader app CRC16=0x%04X", crc16);
+#endif
+
 	LOG_INF("RCV OTA: CRC32 verified OK");
-	rcv_ota.error_code = OTA_STATUS_VERIFY_OK;
+	rcv_ota.state = RCV_OTA_VERIFIED;
 	rcv_ota_send_status();
 }
 
 /*
  * Activation — runs in writer thread context.
- * Prepares bootloader settings, then calls RAM copier (never returns).
+ * Requests an MCUboot upgrade or calls the RAM copier (never returns).
  */
 static void rcv_ota_do_activate(void)
 {
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	/* VERIFY drains all queued DATA writes before this slot is reused. */
+	uint32_t *settings = ota_workspace.pages[0].words;
+	int err = flash_read(flash_dev, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+			     settings, RCV_OTA_SETTINGS_WORDS * sizeof(*settings));
+	if (err) {
+		LOG_ERR("RCV OTA: failed to read bootloader settings page: %d", err);
+		rcv_ota.state = RCV_OTA_ERROR;
+		rcv_ota.error_code = OTA_STATUS_FLASH_ERROR;
+		rcv_ota_send_status();
+		return;
+	}
+
+	settings[0] = RCV_OTA_BANK_VALID_APP | ((uint32_t)prepared_app_crc16 << 16);
+	settings[1] = (settings[1] & 0xFFFF0000u) | RCV_OTA_BANK_INVALID_APP;
+	settings[2] = rcv_ota.image_size;
+#endif
+
 	LOG_WRN("RCV OTA: activating new firmware...");
+	rcv_ota.state = RCV_OTA_ACTIVATING;
+	rcv_ota_send_status();
 
 #if RCV_OTA_USE_MCUBOOT
 	int err = boot_request_upgrade(BOOT_UPGRADE_TEST);
@@ -905,69 +1063,32 @@ static void rcv_ota_do_activate(void)
 	rcv_ota_send_status();
 	k_msleep(100);
 	sys_reboot(SYS_REBOOT_COLD);
-	return;
-#endif
+#elif !defined(CONFIG_BOOTLOADER_MCUBOOT)
+	LOG_WRN("RCV OTA: Copying %u bytes from staging 0x%05X to final 0x%05X",
+		rcv_ota.image_size, rcv_ota.staging_base, rcv_ota.target_flash_base);
+	k_msleep(300); /* Let status + log flush. */
 
-	/* Prepare bootloader settings */
-#if (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER) && !CONFIG_BOOTLOADER_MCUBOOT
-	/* Bootloader needs settings page update to validate the new app */
-	uint16_t crc16 = 0xFFFF;
-	uint8_t buf[256];
-	uint32_t addr = rcv_ota.staging_base;
-	uint32_t remaining = rcv_ota.image_size;
-	while (remaining > 0) {
-		size_t chunk = MIN(remaining, sizeof(buf));
-		flash_read(flash_dev, addr, buf, chunk);
-		/* Nordic SDK CRC-16 (same as nRF5 bootloader / Adafruit UF2) */
-		for (size_t i = 0; i < chunk; i++) {
-			crc16 = (uint8_t)(crc16 >> 8) | (crc16 << 8);
-			crc16 ^= buf[i];
-			crc16 ^= (uint8_t)(crc16 & 0xFF) >> 4;
-			crc16 ^= (crc16 << 8) << 4;
-			crc16 ^= ((crc16 & 0xFF) << 4) << 1;
-		}
-		addr += chunk;
-		remaining -= chunk;
-	}
-
-	prepared_bl_settings = (struct bootloader_settings){
-		.bank_0 = BANK_VALID_APP,
-		.bank_0_crc = crc16,
-		.bank_1 = BANK_INVALID_APP,
-		.padding = 0,
-		.bank_0_size = rcv_ota.image_size,
-	};
-	bl_settings_prepared = true;
-	LOG_INF("RCV OTA: bootloader settings prepared (CRC16=0x%04X)", crc16);
+#if RCV_OTA_NEEDS_BL_SETTINGS
+	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
+				     rcv_ota.image_size, RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+				     settings);
 #else
-	/* No bootloader — no settings page needed */
-	bl_settings_prepared = false;
+	rcv_ota_flash_copy_and_reset(rcv_ota.staging_base, rcv_ota.target_flash_base,
+				     rcv_ota.image_size, 0, NULL);
 #endif
-
-	k_msleep(100); /* Let status + log flush */
-
-	rcv_ota_activate_and_reset();
-	/* Never reached */
+#endif
 }
 
 static int rcv_ota_flush_page_buf(void)
 {
-	if (writer_error) {
+	if (atomic_get(&writer_error)) {
 		return -EIO;
 	}
 
-	/* Copy page buffer into next write slot */
+	/* The producer already owns this slot while the page is nonempty. */
 	uint8_t slot = rcv_ota.next_write_slot;
-	struct page_write_req *req = &page_write_reqs[slot];
+	struct page_write_req *req = &ota_workspace.pages[slot];
 
-	/* Wait until the writer thread finishes with this slot */
-	int sem_ret = k_sem_take(slot_sems[slot], K_MSEC(5000));
-	if (sem_ret != 0) {
-		LOG_ERR("RCV OTA: slot %u busy (timeout)", slot);
-		return -EBUSY;
-	}
-
-	memcpy(req->data, rcv_ota.page_buf, rcv_ota.page_buf_offset);
 	/* Fill remainder with 0xFF */
 	if (rcv_ota.page_buf_offset < RCV_OTA_FLASH_PAGE_SIZE) {
 		memset(&req->data[rcv_ota.page_buf_offset], 0xFF,
@@ -976,171 +1097,185 @@ static int rcv_ota_flush_page_buf(void)
 	req->addr = rcv_ota.page_buf_flash_addr;
 	req->len = rcv_ota.page_buf_offset;
 
-	/* Submit to writer thread (blocks if both slots are busy) */
+	/* Successful submission transfers ownership to the writer. */
 	int ret = k_msgq_put(&page_write_msgq, &slot, K_MSEC(5000));
 	if (ret != 0) {
 		LOG_ERR("RCV OTA: page write queue full (timeout)");
-		k_sem_give(slot_sems[slot]);
+		/* The producer retains the unsubmitted page until retirement. */
 		return -ENOSPC;
 	}
 
-	rcv_ota.next_write_slot = 1 - slot; /* alternate 0/1 */
-
-	/* Advance to next page */
+	rcv_ota.next_write_slot = 1 - slot;
 	rcv_ota.page_buf_flash_addr += RCV_OTA_FLASH_PAGE_SIZE;
 	rcv_ota.page_buf_offset = 0;
-	memset(rcv_ota.page_buf, 0xFF, sizeof(rcv_ota.page_buf));
 
 	return 0;
 }
+#endif /* !CONFIG_RECEIVER_OTA_RAM_ENGINE */
 
-/* ── RAM-resident flash copier ───────────────────────────────────── */
+#if CONFIG_RECEIVER_OTA_RAM_ENGINE
+/* ── In-place RAM engine ─────────────────────────────────────────── */
 
-/*
- * Copies staging area to app region with IRQs disabled.
- * Same approach as tracker OTA: copy function to RAM, disable IRQs + MPU, execute.
- */
-
-struct flash_copy_params {
-	uint32_t src_addr;
-	uint32_t dst_addr;
-	uint32_t size;
-	uint32_t page_size;
-	uint32_t settings_addr;
-	uint32_t settings_data[8];
-	uint32_t settings_words;
-};
-
-__attribute__((noinline))
-static void rcv_ota_flash_copy_from_ram(const struct flash_copy_params *p)
+static void rcv_ota_refuse(uint8_t code)
 {
-	uint32_t pages = (p->size + p->page_size - 1) / p->page_size;
+	rcv_ota.state = RCV_OTA_ERROR;
+	rcv_ota.error_code = code;
+	rcv_ota_send_status();
+	rcv_ota.state = RCV_OTA_IDLE;
+}
 
-	for (uint32_t i = 0; i < pages; i++) {
-		uint32_t dst_page = p->dst_addr + i * p->page_size;
-		uint32_t src_page = p->src_addr + i * p->page_size;
+static bool rcv_ota_find_hid_endpoints(uint8_t *in_ep_out, uint8_t *out_ep_out)
+{
+	const struct device *hid = DEVICE_DT_GET(DT_NODELABEL(hid_dev_0));
 
-		/* Feed hardware WDT */
-		((volatile uint32_t *)0x40010600)[0] = 0x6E524635;
+	if (!device_is_ready(hid)) {
+		return false;
+	}
 
-		uint32_t remaining = p->size - i * p->page_size;
-		uint32_t words = p->page_size / 4;
-		if (remaining < p->page_size) {
-			words = (remaining + 3) / 4;
-		}
+	uint8_t in_ep = 0;
+	uint8_t out_ep = 0;
+	uint32_t ep_active = 0;
+	bool found = false;
 
-		/* Compare — skip identical pages */
-		const volatile uint32_t *cmp_dst = (const volatile uint32_t *)dst_page;
-		const volatile uint32_t *cmp_src = (const volatile uint32_t *)src_page;
-		bool page_match = true;
-		for (uint32_t w = 0; w < words; w++) {
-			if (cmp_dst[w] != cmp_src[w]) {
-				page_match = false;
-				break;
-			}
-		}
-		if (page_match) {
+	STRUCT_SECTION_FOREACH_ALTERNATE(usbd_class_fs, usbd_class_node, c_nd) {
+		if (c_nd->c_data == NULL || usbd_class_get_private(c_nd->c_data) != hid) {
 			continue;
 		}
-
-		/* Erase destination page */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
-		__DSB();
-		NRF_NVMC->ERASEPAGE = dst_page;
-		while (!NRF_NVMC->READY) {}
-
-		/* Write from staging */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
-		__DSB();
-
-		volatile uint32_t *dst = (volatile uint32_t *)dst_page;
-		const volatile uint32_t *src = (const volatile uint32_t *)src_page;
-
-		for (uint32_t w = 0; w < words; w++) {
-			dst[w] = src[w];
-			while (!NRF_NVMC->READY) {}
+		if (c_nd->c_data->api == NULL || c_nd->c_data->api->get_desc == NULL) {
+			return false;
 		}
+		const struct usb_desc_header *const *dhp =
+			c_nd->c_data->api->get_desc(c_nd->c_data, USBD_SPEED_FS);
+
+		if (dhp == NULL) {
+			return false;
+		}
+		ep_active = c_nd->ep_active;
+		for (; *dhp != NULL; dhp++) {
+			if ((*dhp)->bDescriptorType != USB_DESC_ENDPOINT ||
+			    (*dhp)->bLength < sizeof(struct usb_ep_descriptor)) {
+				continue;
+			}
+			const struct usb_ep_descriptor *ep =
+				(const struct usb_ep_descriptor *)(*dhp);
+			uint8_t addr = ep->bEndpointAddress;
+			uint8_t idx = USB_EP_GET_IDX(addr);
+
+			if (idx == 0u || idx > 7u) {
+				return false;
+			}
+			if (USB_EP_DIR_IS_IN(addr)) {
+				if (in_ep != 0u) {
+					return false;
+				}
+				in_ep = idx;
+			} else {
+				if (out_ep != 0u) {
+					return false;
+				}
+				out_ep = idx;
+			}
+		}
+		found = true;
+		break;
 	}
 
-	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
-	__DSB();
-
-	/* Write bootloader settings if requested */
-	if (p->settings_addr != 0) {
-		((volatile uint32_t *)0x40010600)[0] = 0x6E524635;
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
-		__DSB();
-		NRF_NVMC->ERASEPAGE = p->settings_addr;
-		while (!NRF_NVMC->READY) {}
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
-		__DSB();
-		volatile uint32_t *dst = (volatile uint32_t *)p->settings_addr;
-		for (uint32_t w = 0; w < p->settings_words; w++) {
-			dst[w] = p->settings_data[w];
-			while (!NRF_NVMC->READY) {}
-		}
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
-		__DSB();
+	if (!found || in_ep == 0u || out_ep == 0u) {
+		return false;
+	}
+	if (!(ep_active & BIT(in_ep + 16U)) || !(ep_active & BIT(out_ep))) {
+		return false;
+	}
+	if (!(NRF_USBD->EPINEN & BIT(in_ep)) || !(NRF_USBD->EPOUTEN & BIT(out_ep)) ||
+	    NRF_USBD->HALTED.EPIN[in_ep] || NRF_USBD->HALTED.EPOUT[out_ep] ||
+	    !NRF_USBD->USBPULLUP || NRF_USBD->USBADDR == 0u) {
+		return false;
 	}
 
-	/* Reset */
-	SCB->AIRCR = (0x5FA << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;
-	__DSB();
-	for (;;) {}
+	*in_ep_out = in_ep;
+	*out_ep_out = out_ep;
+	return true;
 }
 
-static void rcv_ota_activate_and_reset(void)
+static void rcv_ota_flush_logs(void)
 {
-	LOG_WRN("RCV OTA: Copying %u bytes from staging 0x%05X to final 0x%05X",
-		rcv_ota.image_size, rcv_ota.staging_base, rcv_ota.target_flash_base);
-
-	/* Diagnostic: dump ACL regions to identify write-protected areas */
-	volatile uint32_t *acl_base = (volatile uint32_t *)0x4001E800;
-	for (int i = 0; i < 8; i++) {
-		uint32_t addr = acl_base[i * 4];
-		uint32_t size = acl_base[i * 4 + 1];
-		uint32_t perm = acl_base[i * 4 + 2];
-		if (size > 0) {
-			LOG_WRN("ACL[%d]: addr=0x%08X size=0x%X perm=0x%X", i, addr, size, perm);
-		}
+#ifdef CONFIG_LOG_MODE_DEFERRED
+	/* CONFIG_LOG_PROCESS_THREAD_SLEEP_MS is 100 ms; explicitly wake the
+	 * log thread and give it a bounded window to drain before takeover. */
+	log_thread_trigger();
+	for (int i = 0; i < 30 && log_buffered_cnt() > 0u; i++) {
+		k_msleep(5);
 	}
-
-	k_msleep(200);
-
-	/* Copy flash copier function to RAM */
-	static uint8_t __aligned(4) ram_func_buf[768];
-	uintptr_t func_addr = (uintptr_t)rcv_ota_flash_copy_from_ram;
-	uintptr_t func_start = func_addr & ~1U;
-	memcpy(ram_func_buf, (void *)func_start, sizeof(ram_func_buf));
-
-	static struct flash_copy_params params;
-	params.src_addr = rcv_ota.staging_base;
-	params.dst_addr = rcv_ota.target_flash_base;
-	params.size = rcv_ota.image_size;
-	params.page_size = RCV_OTA_FLASH_PAGE_SIZE;
-
-	if (bl_settings_prepared) {
-		params.settings_addr = RCV_OTA_BOOTLOADER_SETTINGS_ADDR;
-		memcpy(params.settings_data, &prepared_bl_settings,
-		       sizeof(prepared_bl_settings));
-		params.settings_words = sizeof(prepared_bl_settings) / 4;
-	} else {
-		params.settings_addr = 0;
-		params.settings_words = 0;
-	}
-
-	typedef void (*flash_copy_fn)(const struct flash_copy_params *);
-	flash_copy_fn ram_copy = (flash_copy_fn)((uintptr_t)ram_func_buf | 1U);
-
-	__disable_irq();
-
-	MPU->CTRL = 0;
-	__DSB();
-	__ISB();
-
-	ram_copy(&params);
-	/* Never reached */
+#endif
+	k_msleep(20);
 }
+
+static void rcv_ota_enter_ram_engine(uint32_t image_size, uint32_t image_crc32,
+				     uint32_t flash_base)
+{
+	if (image_size < 0x20u) {
+		LOG_ERR("RCV OTA: image too small (%u bytes)", image_size);
+		rcv_ota_refuse(OTA_STATUS_SIZE_ERROR);
+		return;
+	}
+	if (flash_base != 0u && flash_base != RCV_OTA_FLASH_BASE) {
+		LOG_ERR("RCV OTA: in-place update needs the running base 0x%X",
+			RCV_OTA_FLASH_BASE);
+		rcv_ota_refuse(OTA_STATUS_SIZE_ERROR);
+		return;
+	}
+
+	uint32_t aligned_size = ROUND_UP(image_size, RCV_OTA_FLASH_PAGE_SIZE);
+
+	if (aligned_size > RCV_OTA_FLASH_END - RCV_OTA_FLASH_BASE) {
+		LOG_ERR("RCV OTA: aligned image size %u exceeds app partition", aligned_size);
+		rcv_ota_refuse(OTA_STATUS_SIZE_ERROR);
+		return;
+	}
+	if (rcv_ota_range_acl_protected(RCV_OTA_FLASH_BASE, aligned_size, ACL_ACL_PERM_WRITE_Msk) ||
+	    rcv_ota_range_acl_protected(RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+					RCV_OTA_FLASH_PAGE_SIZE,
+					ACL_ACL_PERM_READ_Msk | ACL_ACL_PERM_WRITE_Msk)) {
+		rcv_ota_refuse(OTA_STATUS_FLASH_ERROR);
+		return;
+	}
+
+	uint8_t in_ep = 0;
+	uint8_t out_ep = 0;
+
+	if (!rcv_ota_find_hid_endpoints(&in_ep, &out_ep)) {
+		LOG_ERR("RCV OTA: HID endpoints not active or not recognized");
+		rcv_ota_refuse(OTA_STATUS_ERROR);
+		return;
+	}
+	if (esb_ota_stop_collection()) {
+		rcv_ota_send_status_code(OTA_STATUS_TIMEOUT);
+		return;
+	}
+
+	uint32_t sram_base = DT_REG_ADDR(DT_CHOSEN(zephyr_sram));
+	uint32_t sram_end = sram_base + DT_REG_SIZE(DT_CHOSEN(zephyr_sram));
+
+	struct rcv_ota_ram_params params = {
+		.image_size = image_size,
+		.image_crc32 = image_crc32,
+		.flash_base = RCV_OTA_FLASH_BASE,
+		.flash_end = RCV_OTA_FLASH_END,
+		.sram_base = sram_base,
+		.sram_end = sram_end,
+		.settings_addr = RCV_OTA_BOOTLOADER_SETTINGS_ADDR,
+		.in_ep = in_ep,
+		.out_ep = out_ep,
+		.errata_199 = nrf52_errata_199(),
+	};
+
+	LOG_WRN("RCV OTA: in-place RAM engine, %u bytes, EP in %u out %u",
+		image_size, params.in_ep, params.out_ep);
+	rcv_ota_flush_logs();
+
+	if (!rcv_ota_ram_engine_run(&params)) {
+		LOG_ERR("RCV OTA: RAM engine refused launch parameters");
+		rcv_ota_refuse(OTA_STATUS_ERROR);
+	}
+}
+#endif

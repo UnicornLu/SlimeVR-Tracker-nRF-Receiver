@@ -21,16 +21,22 @@ Packet types in payload:
   gyrQuat: accumulated gyro quaternion + accel/body-frame aligned mag
 
 Output: CSV file with columns depending on mode:
-  raw mode:      seq,gx,gy,gz,ax,ay,az,mx,my,mz,temp
-  gyr_quat mode: seq,qw,qx,qy,qz,ax,ay,az,mx,my,mz,temp
+  raw mode:      seq,gx,gy,gz,ax,ay,az,mx,my,mz,temp,discontinuity
+  gyr_quat mode: seq,qw,qx,qy,qz,ax,ay,az,mx,my,mz,temp,discontinuity
 """
 
 import argparse
-import math
 import struct
 import sys
 import time
 from pathlib import Path
+
+from data_collect_common import (
+    MetadataRepairScheduler,
+    make_control_sender,
+    receiver_serial_for_cdc,
+)
+from data_collect_state import TrackerCollectionState
 
 # SlimeNRF Receiver USB IDs
 SLIME_VID = 0x1209
@@ -50,260 +56,8 @@ def crc8_ccitt(data: bytes, init: int = 0x07) -> int:
     return crc
 
 
-class SensorMetadata:
-    """Stores fields from a raw metadata packet."""
-
-    def __init__(self):
-        self.gyro_range = 0.0
-        self.accel_range = 0.0
-        self.gyro_odr = 0.0  # raw TX Hz (prepare timebase)
-        self.accel_odr = 0.0
-        self.mag_odr = 0.0
-        self.imu_id = 0
-        self.mag_id = 0
-        self.gyro_chip_odr = None  # optional trailer when >0
-        self.gyro_fusion_odr = None  # optional trailer when >0
-        self.received = False
-
-    def parse(self, payload: bytes):
-        if len(payload) < 24:
-            return
-        self.gyro_range = struct.unpack_from("<f", payload, 2)[0]
-        self.accel_range = struct.unpack_from("<f", payload, 6)[0]
-        self.gyro_odr = struct.unpack_from("<f", payload, 10)[0]
-        self.accel_odr = struct.unpack_from("<f", payload, 14)[0]
-        self.mag_odr = struct.unpack_from("<f", payload, 18)[0]
-        self.imu_id = payload[22]
-        self.mag_id = payload[23]
-        self.gyro_chip_odr = None
-        self.gyro_fusion_odr = None
-        if len(payload) >= 28:
-            chip = struct.unpack_from("<f", payload, 24)[0]
-            if math.isfinite(chip) and chip > 0:
-                self.gyro_chip_odr = chip
-                if len(payload) >= 32:
-                    fusion = struct.unpack_from("<f", payload, 28)[0]
-                    if math.isfinite(fusion) and fusion > 0:
-                        self.gyro_fusion_odr = fusion
-        self.received = True
-
-    def __str__(self):
-        parts = [
-            f"Gyro: {self.gyro_range:.0f} dps send@{self.gyro_odr:.0f} Hz",
-        ]
-        if self.gyro_chip_odr is not None:
-            parts[0] += f" chip@{self.gyro_chip_odr:.0f} Hz"
-        if self.gyro_fusion_odr is not None:
-            parts[0] += f" fusion@{self.gyro_fusion_odr:.0f} Hz"
-        parts.append(
-            f"Accel: {self.accel_range:.0f} g @ {self.accel_odr:.0f} Hz, "
-            f"Mag: {self.mag_odr:.0f} Hz, "
-            f"IMU ID: {self.imu_id}, Mag ID: {self.mag_id}"
-        )
-        return ", ".join(parts)
-
-
-class CalibrationData:
-    """Stores calibration data from raw cal packets."""
-
-    def __init__(self):
-        self.accel_BAinv = None
-        self.mag_BAinv = None
-        self.gyro_bias = None
-        self.gyro_sens_scale = None
-        self.tcal_enabled = False
-        self.tcal_num_points = 0
-        self.tcal_temp_min = 0.0
-        self.tcal_temp_max = 0.0
-        self.tcal_correction_offset = None
-        self.tcal_points = []  # list of (temp, bx, by, bz)
-        self._tcal_pending_points = []
-        self._tcal_pending_chunk_idx = -1
-
-    @staticmethod
-    def _is_valid_tcal_point(point):
-        temp, bx, by, bz = point
-        if not all(math.isfinite(v) for v in point):
-            return False
-        return not (temp == 0.0 and bx == 0.0 and by == 0.0 and bz == 0.0)
-
-    @classmethod
-    def _normalize_tcal_points(cls, points):
-        deduped = {}
-        for point in points:
-            if not cls._is_valid_tcal_point(point):
-                continue
-            deduped[f"{point[0]:.2f}"] = point
-        return [deduped[key] for key in sorted(deduped, key=lambda k: float(k))]
-
-    def parse(self, payload: bytes):
-        """Parse a calibration packet. Sub-type at byte[2]."""
-        if len(payload) < 4:
-            return
-        sub_type = payload[2]
-        if sub_type == 0x01:  # ACCEL_CAL
-            if len(payload) >= 51:
-                self.accel_BAinv = list(struct.unpack_from("<12f", payload, 3))
-                print(f"  Calibration: accel BAinv received")
-        elif sub_type == 0x02:  # MAG_CAL
-            if len(payload) >= 51:
-                self.mag_BAinv = list(struct.unpack_from("<12f", payload, 3))
-                print(f"  Calibration: mag BAinv received")
-        elif sub_type == 0x03:  # GYRO_CAL
-            if len(payload) >= 27:
-                self.gyro_bias = list(struct.unpack_from("<3f", payload, 3))
-                self.gyro_sens_scale = list(struct.unpack_from("<3f", payload, 15))
-                print(f"  Calibration: gyro bias + sens received")
-        elif sub_type == 0x04:  # TCAL_STATE
-            if len(payload) >= 26:
-                self.tcal_enabled = bool(payload[3])
-                self.tcal_num_points = struct.unpack_from("<H", payload, 4)[0]
-                self.tcal_temp_min = struct.unpack_from("<f", payload, 6)[0]
-                self.tcal_temp_max = struct.unpack_from("<f", payload, 10)[0]
-                self.tcal_correction_offset = list(struct.unpack_from("<3f", payload, 14))
-                print(
-                    f"  Calibration: T-Cal state (enabled={self.tcal_enabled}, "
-                    f"points={self.tcal_num_points}, "
-                    f"range={self.tcal_temp_min:.0f}-{self.tcal_temp_max:.0f}°C)"
-                )
-                if self.tcal_num_points == 0:
-                    self.tcal_points = []
-                    self._tcal_pending_points = []
-                    self._tcal_pending_chunk_idx = -1
-        elif sub_type == 0x05:  # TCAL_POINTS
-            if len(payload) >= 23:
-                chunk_idx = payload[3]
-                total_count = struct.unpack_from("<H", payload, 4)[0]
-                num_in_chunk = payload[6]
-                last_chunk_idx = ((total_count - 1) // 2) if total_count > 0 else 0
-                if chunk_idx == 0 or self._tcal_pending_chunk_idx >= chunk_idx:
-                    self._tcal_pending_points = []
-                for j in range(num_in_chunk):
-                    offset = 7 + j * 16
-                    if offset + 16 <= len(payload):
-                        temp, bx, by, bz = struct.unpack_from("<4f", payload, offset)
-                        self._tcal_pending_points.append((temp, bx, by, bz))
-                self._tcal_pending_chunk_idx = chunk_idx
-                normalized = self._normalize_tcal_points(self._tcal_pending_points)
-                if not self.tcal_points:
-                    self.tcal_points = normalized
-                    self.tcal_num_points = len(self.tcal_points)
-                if chunk_idx >= last_chunk_idx:
-                    self.tcal_points = normalized
-                    self._tcal_pending_points = []
-                    self._tcal_pending_chunk_idx = -1
-                    self.tcal_num_points = len(self.tcal_points)
-                if len(normalized) <= 2:
-                    print(f"  Calibration: T-Cal points receiving...")
-
-    def write_to_file(self, f):
-        """Append calibration data to metadata file (vqf_core.py-compatible format)."""
-        self.tcal_points = self._normalize_tcal_points(self.tcal_points)
-        self.tcal_num_points = len(self.tcal_points)
-        f.write("\n# Calibration data (from tracker retained memory)\n")
-        # Accel: split BAinv[12] → bias (row 0) + matrix (rows 1-3)
-        if self.accel_BAinv is not None and len(self.accel_BAinv) == 12:
-            f.write(f"acc_cal_bias={','.join(f'{v:.9g}' for v in self.accel_BAinv[:3])}\n")
-            f.write(f"acc_cal_matrix={','.join(f'{v:.9g}' for v in self.accel_BAinv[3:])}\n")
-        # Mag: split BAinv[12] → bias (row 0) + matrix (rows 1-3)
-        if self.mag_BAinv is not None and len(self.mag_BAinv) == 12:
-            f.write(f"mag_cal_bias={','.join(f'{v:.9g}' for v in self.mag_BAinv[:3])}\n")
-            f.write(f"mag_cal_matrix={','.join(f'{v:.9g}' for v in self.mag_BAinv[3:])}\n")
-        if self.gyro_bias is not None:
-            f.write(f"gyro_bias={','.join(f'{v:.9g}' for v in self.gyro_bias)}\n")
-        if self.gyro_sens_scale is not None:
-            f.write(f"gyro_sens_scale={','.join(f'{v:.9g}' for v in self.gyro_sens_scale)}\n")
-        # T-Cal: compact gyro_tcal format (temp:bx,by,bz;temp:bx,by,bz;...)
-        if self.tcal_points:
-            entries = [f"{t:.2f}:{bx:.5f},{by:.5f},{bz:.5f}"
-                       for t, bx, by, bz in self.tcal_points]
-            f.write(f"gyro_tcal={';'.join(entries)}\n")
-
-    @property
-    def has_data(self):
-        return any([self.accel_BAinv, self.mag_BAinv, self.gyro_bias, self.tcal_enabled, self.tcal_points])
-
-
-def parse_raw_imu(payload: bytes, meta: SensorMetadata):
-    """Parse legacy raw IMU packet (float format, no timestamp). Returns a single sample dict."""
-    if len(payload) < 42:
-        return None
-
-    _tracker_id = payload[1]
-    seq = struct.unpack_from(">H", payload, 2)[0]
-
-    # Float gyro/accel (native byte order from ARM, little-endian)
-    gx, gy, gz = struct.unpack_from("<fff", payload, 4)
-    ax, ay, az = struct.unpack_from("<fff", payload, 16)
-
-    flags = payload[40]
-    temp_c = None
-    if len(payload) >= 45:
-        tcal_temp_c = struct.unpack_from("<f", payload, 41)[0]
-        if math.isfinite(tcal_temp_c) and -100.0 < tcal_temp_c < 150.0:
-            temp_c = tcal_temp_c
-
-    # Mag (piggybacked if flag bit 0 is set)
-    mag = None
-    if flags & 0x01:
-        mx, my, mz = struct.unpack_from("<fff", payload, 28)
-        mag = (mx, my, mz)
-
-    return {
-        "seq": seq,
-        "gyro": (gx, gy, gz),
-        "accel": (ax, ay, az),
-        "mag": mag,
-        "temp_c": temp_c,
-    }
-
-
-def parse_raw_imu_quat(payload: bytes, meta: SensorMetadata):
-    """Parse raw IMU + gyrQuat packet. Returns sample dict."""
-    if len(payload) < 46:
-        return None
-
-    seq = struct.unpack_from(">H", payload, 2)[0]
-    qw, qx, qy, qz = struct.unpack_from("<ffff", payload, 4)
-    ax, ay, az = struct.unpack_from("<fff", payload, 20)
-
-    flags = payload[44]
-    temp_c = None
-    if len(payload) >= 49:
-        tcal_temp_c = struct.unpack_from("<f", payload, 45)[0]
-        if math.isfinite(tcal_temp_c) and -100.0 < tcal_temp_c < 150.0:
-            temp_c = tcal_temp_c
-
-    mag = None
-    if flags & 0x01:
-        mx, my, mz = struct.unpack_from("<fff", payload, 32)
-        mag = (mx, my, mz)
-
-    return {
-        "seq": seq,
-        "gyr_quat": (qw, qx, qy, qz),
-        "accel": (ax, ay, az),
-        "mag": mag,
-        "temp_c": temp_c,
-    }
-
-
-def parse_raw_mag(payload: bytes, _meta: SensorMetadata):
-    """Parse legacy raw mag packet (float format)."""
-    if len(payload) < 16:
-        return None
-
-    seq = struct.unpack_from(">H", payload, 2)[0]
-    mx, my, mz = struct.unpack_from("<fff", payload, 4)
-
-    return {
-        "seq": seq,
-        "mag": (mx, my, mz),
-    }
-
-
-def read_frames(port, baudrate=115200):
-    """Generator that yields parsed frames from serial port."""
+def read_frames(port, baudrate=115200, yield_idle=False):
+    """Generator yielding parsed frames; optionally emits timeout heartbeats."""
     import serial
 
     ser = serial.Serial(port, baudrate, timeout=0.1)
@@ -362,226 +116,141 @@ def read_frames(port, baudrate=115200):
                 buf = buf[total_frame:]
 
             if not data:
-                time.sleep(0.001)
+                if yield_idle:
+                    yield None
+                else:
+                    time.sleep(0.001)
     finally:
         ser.close()
 
-
-def collect(port, output_path, duration=None):
-    """Main data collection loop with incremental file writing."""
-    meta = SensorMetadata()
-    cal = CalibrationData()
+def collect(port, output_path, duration=None, batch=False, control_port=None, baudrate=115200):
+    """Collect raw data, optionally maintaining independent tracker states."""
     start_time = time.time()
-    first_sample_time = None
-    frame_count = 0
-    sample_count = 0
     last_status = start_time
-    last_status_samples = 0
-    last_rssi = 0
-    retransmit_count = 0
-    gap_count = 0  # sequence gaps never filled (actual loss)
-    data_mode = "raw"  # switches to "gyr_quat" when gyrQuat packets arrive
-    meta_written = False  # metadata file written once on first IMU data
-
-    # Reorder buffer for ARQ retransmits
-    REORDER_BUF_MAX = 200  # match receiver raw ARQ stale window before force-flush
-    reorder_buf = {}  # seq -> csv_line
-    write_cursor = None
-
-    base = Path(output_path)
-    meta_path = base.with_suffix(".meta.txt")
-    csv_path = base.with_suffix(".csv")
+    status_ticks = 0
+    last_status_arrivals = 0
+    states = {}
+    legacy_state = TrackerCollectionState(output_path)
+    if not batch:
+        legacy_state.open_csv()
+    sender = make_control_sender(
+        control_port,
+        receiver_serial=receiver_serial_for_cdc(port),
+        baudrate=baudrate,
+    )
+    scheduler = MetadataRepairScheduler(sender, session_start=start_time)
 
     print(f"Collecting data from {port}...")
-    print(f"Output: {csv_path}")
+    if batch:
+        print(f"Output: {Path(output_path)}.tracker-<id>.csv")
+    else:
+        print(f"Output: {legacy_state.csv_path}")
     if duration:
         print(f"Duration: {duration}s")
     print("Press Ctrl+C to stop\n")
 
-    csv_file = open(csv_path, "w")
-    csv_file.write("seq,gx,gy,gz,ax,ay,az,mx,my,mz,temp\n")
-
     try:
-        for esb_payload, rssi, rx_ticks in read_frames(port):
+        for frame in read_frames(port, baudrate, yield_idle=True):
+            if frame is None:
+                scheduler.service(list(states.values()) if batch else [legacy_state], time.time())
+                continue
+            esb_payload, rssi, rx_ticks = frame
+            if not esb_payload:
+                continue
             pkt_type = esb_payload[0]
-            frame_count += 1
-            last_rssi = rssi
-
-            if pkt_type == 0x12:  # Metadata
-                meta.parse(esb_payload)
-                print(f"\nMetadata received: {meta}")
-
-            elif pkt_type == 0x14:  # Calibration data
-                cal.parse(esb_payload)
-                print(f"  Cal sub={esb_payload[2]} accel={cal.accel_BAinv is not None} mag={cal.mag_BAinv is not None} gyro={cal.gyro_bias is not None}")
-
-            elif pkt_type == 0x10 or pkt_type == 0x13:  # Raw IMU or gyrQuat
-                # Detect mode on first packet
-                if pkt_type == 0x13 and data_mode == "raw":
-                    data_mode = "gyr_quat"
-                    csv_file.close()
-                    csv_file = open(csv_path, "w")
-                    csv_file.write("seq,qw,qx,qy,qz,ax,ay,az,mx,my,mz,temp\n")
-
-                # Write metadata file once on first IMU data arrival
-                if meta.received and not meta_written:
-                    meta_written = True
-                    with open(meta_path, "w") as f:
-                        f.write(f"gyro_range_dps={meta.gyro_range}\n")
-                        f.write(f"accel_range_g={meta.accel_range}\n")
-                        f.write(f"gyro_odr_hz={meta.gyro_odr}\n")
-                        if meta.gyro_chip_odr is not None:
-                            f.write(f"gyro_chip_odr_hz={meta.gyro_chip_odr}\n")
-                        if meta.gyro_fusion_odr is not None:
-                            f.write(f"gyro_fusion_odr_hz={meta.gyro_fusion_odr}\n")
-                        f.write(f"accel_odr_hz={meta.accel_odr}\n")
-                        f.write(f"mag_odr_hz={meta.mag_odr}\n")
-                        f.write(f"imu_id={meta.imu_id}\n")
-                        f.write(f"mag_id={meta.mag_id}\n")
-                        f.write("temp_source=tcal_float_c\n")
-                        f.write(f"data_mode={data_mode}\n")
-                        if cal.has_data:
-                            cal.write_to_file(f)
-                    print(f"  Metadata + calibration written to {meta_path}")
-
-                if pkt_type == 0x13:
-                    s = parse_raw_imu_quat(esb_payload, meta)
-                else:
-                    s = parse_raw_imu(esb_payload, meta)
-                if s:
-                    seq = s["seq"]
-
-                    # Detect late retransmit (behind write cursor)
-                    if write_cursor is not None:
-                        diff = (seq - write_cursor) & 0xFFFF
-                        if diff > 0x8000:
-                            retransmit_count += 1
-                            continue
-                    if seq in reorder_buf:
-                        continue
-
-                    if write_cursor is None:
-                        write_cursor = seq
-                        first_sample_time = time.time()
-
-                    mag = s.get("mag") or (0.0, 0.0, 0.0)
-                    temp = s.get('temp_c') or 0.0
-
-                    if data_mode == "gyr_quat":
-                        q = s["gyr_quat"]
-                        csv_line = (
-                            f"{seq},"
-                            f"{q[0]:.9f},{q[1]:.9f},{q[2]:.9f},{q[3]:.9f},"
-                            f"{s['accel'][0]:.6f},{s['accel'][1]:.6f},{s['accel'][2]:.6f},"
-                            f"{mag[0]:.6f},{mag[1]:.6f},{mag[2]:.6f},"
-                            f"{temp:.6f}\n"
-                        )
-                    else:
-                        csv_line = (
-                            f"{seq},"
-                            f"{s['gyro'][0]:.6f},{s['gyro'][1]:.6f},{s['gyro'][2]:.6f},"
-                            f"{s['accel'][0]:.6f},{s['accel'][1]:.6f},{s['accel'][2]:.6f},"
-                            f"{mag[0]:.6f},{mag[1]:.6f},{mag[2]:.6f},"
-                            f"{temp:.6f}\n"
-                        )
-
-                    reorder_buf[seq] = csv_line
-
-                    # Detect retransmit: packet filling a gap in reorder buffer
-                    if (seq - write_cursor) & 0xFFFF > 0 and \
-                       (seq - write_cursor) & 0xFFFF < REORDER_BUF_MAX:
-                        has_later = any(
-                            0 < ((s2 - seq) & 0xFFFF) < REORDER_BUF_MAX
-                            for s2 in reorder_buf if s2 != seq
-                        )
-                        if has_later:
-                            retransmit_count += 1
-
-                    # Flush contiguous
-                    while write_cursor in reorder_buf:
-                        csv_file.write(reorder_buf.pop(write_cursor))
-                        sample_count += 1
-                        write_cursor = (write_cursor + 1) & 0xFFFF
-
-                    # Force flush if too many buffered
-                    if len(reorder_buf) >= REORDER_BUF_MAX:
-                        sorted_seqs = sorted(reorder_buf.keys(),
-                                             key=lambda s: (s - write_cursor) & 0xFFFF)
-                        for sq in sorted_seqs:
-                            gap = (sq - write_cursor) & 0xFFFF
-                            if gap > 0:
-                                gap_count += gap
-                                write_cursor = sq
-                            csv_file.write(reorder_buf[sq])
-                            sample_count += 1
-                            write_cursor = (write_cursor + 1) & 0xFFFF
-                        reorder_buf.clear()
-
-            # Flush periodically with status update
+            if batch and pkt_type in (0x10, 0x11, 0x12, 0x13, 0x14):
+                if len(esb_payload) < 2:
+                    continue
+                tracker_id = esb_payload[1]
+                if not 0 <= tracker_id <= 15:
+                    print(f"Ignoring packet with invalid tracker ID {tracker_id}")
+                    continue
+                state = states.get(tracker_id)
+                if state is None:
+                    state = TrackerCollectionState(output_path, tracker_id)
+                    states[tracker_id] = state
+            else:
+                state = legacy_state
             now = time.time()
+            scheduler.service(list(states.values()) if batch else [legacy_state], now)
+            state.handle_payload(esb_payload, now, rssi=rssi)
+
             if now - last_status >= 2.0:
-                csv_file.flush()
-                elapsed = now - (first_sample_time or start_time)
+                all_states = list(states.values()) if batch else [legacy_state]
+                status_ticks += 1
+                arrivals = sum(s.sample_count + len(s.reorder_buf) for s in all_states)
+                sample_count = sum(s.sample_count for s in all_states)
+                gap_count = sum(s.gap_count for s in all_states)
+                elapsed = now - (min(
+                    (s.first_sample_time for s in all_states if s.first_sample_time is not None),
+                    default=start_time,
+                ))
                 period = now - last_status
-                period_samples = sample_count - last_status_samples
-                rate = period_samples / period if period > 0 else 0
-                buffered = len(reorder_buf)
-                retx_info = f", Retx: {retransmit_count}" if retransmit_count > 0 else ""
-                buf_info = f", Buf: {buffered}" if buffered > 0 else ""
+                rate = (arrivals - last_status_arrivals) / period if period > 0 else 0
+                buffered = sum(len(s.reorder_buf) for s in all_states)
                 total = sample_count + gap_count
                 loss_pct = gap_count / total * 100 if total > 0 else 0
-                loss_info = f", Loss: {gap_count} ({loss_pct:.1f}%)" if gap_count > 0 else ""
                 print(
-                    f"\r[{elapsed:.1f}s] Samples: {sample_count} ({rate:.0f}/s)"
-                    f"{retx_info}{buf_info}{loss_info}, RSSI: {last_rssi}   ",
+                    f"\r[{elapsed:.1f}s] in:{rate:.0f}/s ok:{sample_count} "
+                    f"loss:{gap_count} ({loss_pct:.1f}%) buf:{buffered} "
+                    f"rssi:{max((s.last_rssi for s in all_states), default=0)} "
+                    f"trackers:{len(all_states)}   ",
                     end="",
                     flush=True,
                 )
+                if batch and status_ticks % 5 == 0:
+                    detail = "  ".join(
+                        f"t{item.tracker_id}:"
+                        f"{(item.sample_count + len(item.reorder_buf) - item.last_status_samples) / period:.0f}/s"
+                        f" ok={item.sample_count} loss={item.gap_count}"
+                        for item in all_states
+                    )
+                    print(f"\n  {detail}", flush=True)
+                for item in all_states:
+                    item.flush()
+                    item.last_status_samples = item.sample_count + len(item.reorder_buf)
+                last_status_arrivals = arrivals
                 last_status = now
-                last_status_samples = sample_count
 
-            if duration and first_sample_time and (now - first_sample_time >= duration):
+            first_sample = min(
+                (s.first_sample_time for s in states.values() if s.first_sample_time is not None),
+                default=legacy_state.first_sample_time,
+            ) if batch else legacy_state.first_sample_time
+            if duration and first_sample and now - first_sample >= duration:
                 break
-
     except KeyboardInterrupt:
         print("\n\nStopping collection...")
     finally:
-        # Flush remaining reorder buffer
-        if reorder_buf and write_cursor is not None:
-            sorted_seqs = sorted(reorder_buf.keys(),
-                                 key=lambda s: (s - write_cursor) & 0xFFFF)
-            for sq in sorted_seqs:
-                gap = (sq - write_cursor) & 0xFFFF
-                if gap > 0:
-                    gap_count += gap
-                    write_cursor = sq
-                csv_file.write(reorder_buf[sq])
-                sample_count += 1
-                write_cursor = (write_cursor + 1) & 0xFFFF
-            reorder_buf.clear()
-        csv_file.close()
+        all_states = list(states.values()) if batch else [legacy_state]
+        first_sample = min(
+            (s.first_sample_time for s in all_states if s.first_sample_time is not None),
+            default=None,
+        )
+        end_time = time.time()
+        data_duration = end_time - first_sample if first_sample else 0
+        for state in all_states:
+            state.finalize(end_time)
+        scheduler.close()
 
-    data_duration = (time.time() - first_sample_time) if first_sample_time else 0
-    print(f"\n\nCollection complete:")
-    print(f"  Duration: {data_duration:.1f}s")
-    print(f"  Samples: {sample_count} -> {csv_path}")
-    print(f"  Retransmits received: {retransmit_count}")
+    sample_count = sum(s.sample_count for s in all_states)
+    gap_count = sum(s.gap_count for s in all_states)
+    retransmit_count = sum(s.retransmit_count for s in all_states)
     total = sample_count + gap_count
     loss_pct = gap_count / total * 100 if total > 0 else 0
+    print("\n\nCollection complete:")
+    print(f"  Duration: {data_duration:.1f}s")
+    print(f"  Samples: {sample_count}")
+    print(f"  Retransmits received: {retransmit_count}")
     print(f"  Gaps (lost): {gap_count} ({loss_pct:.2f}%)")
-    if meta_written:
-        with open(meta_path, "a") as f:
-            # Final calibration write — ensures all late-arriving cal data is saved
-            if cal.has_data:
-                f.write(f"\n# Final calibration (complete)\n")
-                cal.write_to_file(f)
-            f.write(f"\n# Collection summary\n")
-            f.write(f"duration_s={data_duration:.3f}\n")
-            f.write(f"sample_count={sample_count}\n")
-            f.write(f"gap_count={gap_count}\n")
-        print(f"  Metadata: {meta_path}")
-        print(f"  Data mode: {data_mode}")
-
+    print(f"  Unknown boundaries: {sum(s.reorder.unknown_boundaries for s in all_states)}")
+    for state in all_states:
+        if batch:
+            print(f"  Tracker-{state.tracker_id}: {state.sample_count} samples -> {state.csv_path}")
+        else:
+            print(f"  Samples: {state.sample_count} -> {state.csv_path}")
+        if state.meta_written:
+            print(f"  Metadata: {state.meta_path}")
+            print(f"  Data mode: {state.data_mode}")
 
 def find_data_port():
     """Find SlimeNRF CDC ports and list them for the user.
@@ -612,7 +281,7 @@ def find_data_port():
     for i, p in enumerate(candidates):
         iface = getattr(p, 'interface_number', '?')
         print(f"  [{i}] {p.device}  (interface={iface}, {p.description})")
-    print(f"\nData port is usually the higher-numbered port.")
+    print("\nData port is usually the higher-numbered port.")
     print(f"Specify the port manually, e.g.: data_collect.py {candidates[-1].device}")
     return None
 
@@ -648,6 +317,16 @@ def main():
         default=115200,
         help="Serial baudrate (default: 115200, CDC ACM ignores this)",
     )
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Collect independent output files for each tracker ID",
+    )
+    parser.add_argument(
+        "--control-port",
+        default=None,
+        help="CDC console port for collectmeta requests; otherwise use serial-matched HID control.",
+    )
 
     args = parser.parse_args()
 
@@ -664,8 +343,15 @@ def main():
             print("Error: No SlimeNRF receiver found. "
                   "Specify port manually, e.g.: data_collect.py /dev/ttyACM1")
             sys.exit(1)
+    collect(
+        port,
+        args.output,
+        args.duration,
+        batch=args.batch,
+        control_port=args.control_port,
+        baudrate=args.baudrate,
+    )
 
-    collect(port, args.output, args.duration)
 
 
 if __name__ == "__main__":
