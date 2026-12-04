@@ -185,6 +185,15 @@ jobs:
           git -C SlimeVR-Tracker-nRF-Receiver checkout "${{ steps.generate-vars.outputs.repo-hash }}"
           git -C SlimeVR-Tracker-nRF-Receiver submodule update --init --recursive --depth 1
 
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 💻 Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: 🧪 Host Tests - Antenna Diversity
+        run: python3 tests/host/antenna_div/run.py
+
   build:
     needs: setup
     strategy:
