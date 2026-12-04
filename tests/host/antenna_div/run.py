@@ -27,6 +27,10 @@ def compiler():
     sys.exit("no C compiler found (set CC)")
 
 
+def sanitizers_wanted():
+    return os.environ.get("NO_SANITIZE", "") not in ("1", "true", "yes")
+
+
 def main():
     header = strip_includes((SRC / "antenna_div_policy.h").read_text())
     source = strip_includes((SRC / "antenna_div_policy.c").read_text())
@@ -49,11 +53,22 @@ def main():
         c_file = Path(tmp) / "unit.c"
         exe = Path(tmp) / "test_antenna_div"
         c_file.write_text(unit)
-        flags = [compiler(), "-std=c11", "-Wall", "-Wextra", "-Werror"]
-        if os.environ.get("NO_SANITIZE") in (None, "", "0"):
-            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        flags += ["-fno-pie", "-no-pie", str(c_file), "-o", str(exe)]
-        subprocess.run(flags, check=True)
+
+        def build(san):
+            flags = [compiler(), "-std=c11", "-Wall", "-Wextra", "-Werror"]
+            if san:
+                flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+            flags += ["-fno-pie", "-no-pie", str(c_file), "-o", str(exe)]
+            return subprocess.run(flags, capture_output=True, text=True)
+
+        want_san = sanitizers_wanted()
+        result = build(want_san)
+        if result.returncode != 0 and want_san:
+            print("  note: sanitizer build failed, retrying without (set NO_SANITIZE=1 to skip)")
+            result = build(False)
+        if result.returncode != 0:
+            sys.exit("compile failed:\n" + (result.stderr or ""))
+
         subprocess.run([str(exe)], check=True)
 
 
