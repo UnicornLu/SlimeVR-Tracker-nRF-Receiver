@@ -102,6 +102,16 @@
 
 &gpio0 {
 	status = "okay";
+
+	/* SE2431L CSD (pin 20) is wired to P0.02. It has to stay high: with CSD
+	 * low the FEM stays in mode 0 and neither the PA nor the LNA is enabled.
+	 */
+	csd_hog: csd-hog {
+		gpio-hog;
+		gpios = <2 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "SE2431L CSD";
+	};
 };
 
 &gpio1 {
