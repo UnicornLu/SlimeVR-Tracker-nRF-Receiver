@@ -111,18 +111,26 @@ config ANT_DIV_PA_GAIN_DB
     default 23
     range 0 30
     help
-        Nominal small-signal gain of the SE2431L PA path. Used to bound
-        the radio TX power so the FEM output stays near the target EIRP.
+        Nominal small-signal gain of the SE2431L PA path. Keep it equal
+        to the devicetree tx-gain-db of the FEM node. It is only used by
+        the compile-time sanity check in src/connection/esb.c; MPSL does
+        the actual TX power split.
 
 config ANT_DIV_MAX_NRF_TX_POWER_DBM
-    int "Maximum nRF radio TX power with the SE2431L PA (dBm)"
+    int "Maximum nRF radio port TX power (dBm)"
     depends on ANT_DIV
-    default 0
+    default 8
     range -40 8
     help
-        Maximum CONFIG_RADIO_TX_POWER accepted when the SE2431L PA path
-        is enabled. The PA adds ANT_DIV_PA_GAIN_DB, so keep the radio
-        level low enough for the target EIRP and recalibrate on hardware.
+        Upper bound for the power the nRF radio port itself delivers
+        while the SE2431L PA is enabled.
+
+        CONFIG_RADIO_TX_POWER is the target power at the FEM output:
+        the NCS ESB driver hands it to MPSL, which splits it into a
+        radio level plus the FEM PA control using the devicetree
+        tx-gain-db. The radio level is therefore
+        CONFIG_RADIO_TX_POWER - ANT_DIV_PA_GAIN_DB, and it must stay at
+        or below this bound (8 dBm is the nRF52 maximum).
 
 config RADIO_RF_CHANNEL
     int "Radio RF channel"

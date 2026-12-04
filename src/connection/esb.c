@@ -61,9 +61,16 @@
 
 LOG_MODULE_REGISTER(esb_event, LOG_LEVEL_INF);
 
+/*
+ * CONFIG_RADIO_TX_POWER is the target power at the FEM output; MPSL splits it
+ * into a radio level and a PA control value using the devicetree tx-gain-db.
+ * The radio level is therefore CONFIG_RADIO_TX_POWER - PA gain and it must stay
+ * inside the nRF52 range, otherwise MPSL clamps and the target EIRP is missed.
+ */
 #if defined(CONFIG_ANT_DIV) && (CONFIG_ANT_DIV_PA_GAIN_DB > 0)
-BUILD_ASSERT(CONFIG_RADIO_TX_POWER <= CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM,
-	     "CONFIG_RADIO_TX_POWER is above CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM; the SE2431L PA would overshoot the calibrated EIRP");
+BUILD_ASSERT((CONFIG_RADIO_TX_POWER - CONFIG_ANT_DIV_PA_GAIN_DB) <=
+		     CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM,
+	     "Radio port power (CONFIG_RADIO_TX_POWER - CONFIG_ANT_DIV_PA_GAIN_DB) exceeds CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM; lower CONFIG_RADIO_TX_POWER or the PA gain");
 #endif
 
 //|type    |description

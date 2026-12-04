@@ -17,10 +17,16 @@
 
 / {
 	nrf_radio_fem: se2431l_fem {
-		compatible = "generic-fem-two-ctrl-pins";
-		ctx-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>; /* CTX: 1 = TX */
+		/* NCS 3.4 (Zephyr 4.x) binding name; the dt-derived Kconfig
+		 * symbol MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT is keyed on it.
+		 */
+		compatible = "radio-fem-two-ctrl-pins";
+		/* P1.00/P1.01 are free on the nRF52840 DK; on a real board use
+		 * the actual wiring. GPIO0 11/13 are button0/led0 there.
+		 */
+		ctx-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>; /* CTX: 1 = TX */
 		ctx-settle-time-us = <23>;
-		crx-gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>; /* CPS: 1 = RX LNA */
+		crx-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>; /* CPS: 1 = RX LNA */
 		crx-settle-time-us = <5>;
 		tx-gain-db = <23>;
 		rx-gain-db = <12>;
@@ -28,7 +34,7 @@
 
 	antdiv: antenna-diversity {
 		compatible = "slimevr,antenna-diversity";
-		ant-sel-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>; /* 0 = ANT1, 1 = ANT2 */
+		ant-sel-gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>; /* 0 = ANT1, 1 = ANT2 */
 	};
 };
 

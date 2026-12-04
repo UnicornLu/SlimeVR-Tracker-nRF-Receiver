@@ -143,6 +143,16 @@ void antenna_div_set_mode(enum antenna_div_mode mode)
 
 void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
 {
+	/*
+	 * Without a working ANT_SEL GPIO there is no second antenna to compare
+	 * against: recording samples would split them across two labels while the
+	 * hardware never switches, so stay quiet instead. OFF parks the switch on
+	 * ANT1 and stops collecting as well.
+	 */
+	if (!gpio_ready || ant_mode == ANTENNA_DIV_MODE_OFF) {
+		return;
+	}
+
 	antenna_div_policy_note_rx(&ant_stats, tracker_id, current_ant, rssi);
 	if (gap) {
 		antenna_div_policy_note_loss(&ant_stats, tracker_id, current_ant);

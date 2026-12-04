@@ -54,9 +54,9 @@ code. The SE2431L fits the MPSL "simple GPIO" FEM profile: two control pins
 Devicetree (see docs/overlays/se2431l-fem.overlay):
 
     nrf_radio_fem: se2431l_fem {
-        compatible = "generic-fem-two-ctrl-pins";
-        ctx-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;  /* CTX  */
-        crx-gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>;  /* CPS  */
+        compatible = "radio-fem-two-ctrl-pins";
+        ctx-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;  /* CTX  */
+        crx-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;  /* CPS  */
         ctx-settle-time-us = <23>;
         crx-settle-time-us = <5>;
         tx-gain-db = <23>;
@@ -70,6 +70,11 @@ Kconfig (see docs/overlays/se2431l-fem.conf):
     CONFIG_MPSL_FEM=y
     CONFIG_MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT=y
     CONFIG_MPSL_FEM_SIMPLE_GPIO=y
+
+The template also sets CONFIG_MPSL=y. Every FEM board in this repository does
+the same; CONFIG_MPSL_FEM_ONLY (link MPSL without initializing it) is the
+alternative if MPSL initialization ever conflicts with ESB on a board, but it is
+untested here.
 
 MPSL then drives CTX/CPS for all ESB transmit, receive, ACK and retransmit
 paths; no application code is needed for PA/LNA switching. MPSL knows only two
@@ -85,14 +90,17 @@ Two details matter:
    about 192 us from Rx enable; SE2431L itself settles within about 1 us
    (switch on/off < 1 us, PA rise/fall <= 800 ns), so the nRF-side gap can stay
    small if the matching network is clean.
-2. **PA gain and TX power.** The PA adds about 23 dB. CONFIG_RADIO_TX_POWER is
-   the nRF radio level, not the FEM output. With the PA enabled, a radio level
-   near -3 dBm produces about 20 dBm at the FEM; the template starts at 0 dBm.
-   The firmware now rejects CONFIG_RADIO_TX_POWER above
-   CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM whenever CONFIG_ANT_DIV is enabled, so a
-   wrong value fails the build instead of saturating the PA on air. Calibrate
-   on real hardware: PA compression, supply voltage and antenna VSWR all shift
-   the usable level.
+2. **PA gain and TX power.** CONFIG_RADIO_TX_POWER is the target power at the
+   FEM output, not the radio level: the NCS ESB driver passes it to
+   mpsl_fem_tx_power_split(), which subtracts the devicetree tx-gain-db and sets
+   both RADIO.TXPOWER and the FEM PA control. A 20 dBm target with a 23 dB PA
+   puts the radio port near -3 dBm.
+   The build-time check in src/connection/esb.c therefore compares
+   CONFIG_RADIO_TX_POWER - CONFIG_ANT_DIV_PA_GAIN_DB against
+   CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM (default 8 dBm, the nRF52 maximum), so a
+   target the radio cannot reach fails the build instead of silently clamping.
+   Calibrate on real hardware: PA compression, supply voltage and antenna VSWR
+   all shift the usable level.
 
 ## 4. Diversity measurement firmware
 
@@ -116,7 +124,11 @@ Modes:
 | ant1 / ant2 | Lock one antenna, keep sampling |
 | window (default) | Hold one antenna for CONFIG_ANT_DIV_WINDOW_MS (2000 ms), then switch |
 | alt | Switch after CONFIG_ANT_DIV_ALT_PACKETS (32) accepted frames |
-| off | Park on ANT1 |
+| off | Park on ANT1 and stop sampling |
+
+If the antdiv devicetree node is missing or the ANT_SEL GPIO cannot be
+configured, the module reports the reason on the console and records nothing,
+instead of splitting samples between two antennas that never switch.
 
 Switching happens only after a received frame has been processed, in the ESB
 receive path, so the antenna never changes in the middle of a packet. Window
@@ -185,6 +197,13 @@ Decision rule after collecting data (per tracker, both antennas with at least
   directly. With the SE2431L it also needs CTX low and CPS high; the MPSL
   simple-GPIO implementation already does that through the FEM API. The module
   keeps working, but the FEM gain is not compensated in its output.
+- **scan versus diversity:** during a raw RSSI scan ESB reception stops, so no
+  frames reach the diversity module and ANT_SEL stays where the last rotation
+  left it; rssi_scan_fem.c also disables the FEM for the scan. Scan numbers are
+  therefore one antenna without LNA gain and are not comparable with the
+  per-antenna values from antdiv status. Lock the antenna with antdiv ant1
+  before a scan that must match a measurement run, and add rx-gain-db back when
+  comparing scan RSSI with receive-path RSSI.
 - **TX power:** must be calibrated per board (supply, matching, antenna). The
   build-time assert only prevents obviously unsafe settings.
 - **Sleep:** CSD tied to VDD keeps the FEM out of its 0.05 uA sleep state.

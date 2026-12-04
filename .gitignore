@@ -19,3 +19,4 @@ __pycache__/
 
 # Local tracker event captures
 tracker-events-*.jsonl
+/drivers-docs
