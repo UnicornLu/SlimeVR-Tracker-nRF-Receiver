@@ -25,6 +25,12 @@ static void log_message(const char *format, ...) { (void)format; }
 #define TEST_ALL_JOIN_CONFIG_GRACE_MS 1500
 #define K_SEM_DEFINE(name, initial, maximum) struct fixture_sem name = {initial}
 
+/* esb.c only calls this under CONFIG_ANT_DIV; host amalgams do not link it. */
+static void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
+{
+	(void)tracker_id; (void)rssi; (void)gap;
+}
+
 typedef int32_t atomic_t;
 typedef int32_t atomic_val_t;
 struct fixture_sem { unsigned count; };

@@ -85,7 +85,11 @@ constants = "\n".join(re.findall(
 constants += "\n" + "\n".join(re.findall(
     r"^#define (?:PING_TIMEOUT_MS|PING_CLEAN_REACQUIRE_STREAK)\b[^\n]*", esb, re.M))
 fixture = fixture.replace("/* PROTOCOL CONSTANTS */", constants)
-fixture = '#include "rssi_scan_fem.h"\n' + fixture
+fixture = ('#include "rssi_scan_fem.h"\n'
+           "#include <stdint.h>\n#include <stdbool.h>\n"
+           "/* esb.c only calls this under CONFIG_ANT_DIV; host amalgams do not link it. */\n"
+           "static void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)\n"
+           "{\n\t(void)tracker_id; (void)rssi; (void)gap;\n}\n") + fixture
 fixture = fixture.replace("/* ACTUAL_COMMON */", common)
 fixture = fixture.replace("/* ACTUAL_RECEIVE_ON */", receive_on)
 fixture = fixture.replace("/* ACTUAL_RECEIVE_OFF */", receive_off)

@@ -286,6 +286,12 @@ static void k_work_schedule(int *work, int delay) { (void)work; (void)delay; }
 /* ACTUAL HID FIFO */
 
 
+/* esb.c only calls this under CONFIG_ANT_DIV; host amalgams do not link it. */
+static void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
+{
+	(void)tracker_id; (void)rssi; (void)gap;
+}
+
 /* ACTUAL PRODUCTION FUNCTIONS */
 
 #if defined(CONFIG_TDMA_DIAGNOSTICS)

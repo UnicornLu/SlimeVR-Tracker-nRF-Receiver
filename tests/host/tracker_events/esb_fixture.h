@@ -97,6 +97,11 @@ static bool hid_write_packet_n(const uint8_t *packet, uint8_t rssi) {
 }
 #define tracker_events_pairing_cleanup checked_cleanup
 #define relay_hid_packet hid_write_packet_n
+/* esb.c only calls this under CONFIG_ANT_DIV; host amalgams do not link it. */
+static void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
+{
+	(void)tracker_id; (void)rssi; (void)gap;
+}
 #define relay_defer_capture relay_coord_capture
 #include "esb_event_paths.inc"
 #undef tracker_events_pairing_cleanup

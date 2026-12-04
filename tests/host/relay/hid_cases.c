@@ -105,8 +105,10 @@ static void test_fast_repair(void)
 	CHECK(!relay_coord_was_published(&relay_coord, 2, 10));
 	r.records[0].source.frame=source.data; r.records[0].source.length=source.length;
 	packet.length = relay_repair_encode(packet.data, &r);
+	unsigned ad_before = antenna_div_calls;
 	esb_receive_repair(&packet, at);
 	CHECK(hid_count == 1);
+	CHECK(antenna_div_calls == ad_before); /* relayed RSSI must not reach antenna stats */
 	CHECK(!memcmp(hid_out[0].pkt, direct.pkt, sizeof(direct.pkt)));
 	CHECK(direct.rssi == 60 && hid_out[0].rssi == 60);
 	CHECK(shadow_seen == (1U << 2)); /* valid repairs renew membership */

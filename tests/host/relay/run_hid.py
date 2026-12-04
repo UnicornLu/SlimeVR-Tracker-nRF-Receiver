@@ -104,6 +104,12 @@ static bool hid_try_write_packet_n(const uint8_t *data, uint8_t rssi)
 #define relay_hid_packet esb_forward_tracker_packet
 #define relay_defer_capture relay_coord_capture
 static struct relay_coord relay_coord;
+/* esb.c only calls this under CONFIG_ANT_DIV; counted so relayed frames can be asserted silent. */
+static unsigned antenna_div_calls;
+static void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
+{
+	(void)tracker_id; (void)rssi; (void)gap; antenna_div_calls++;
+}
 '''
 
 
