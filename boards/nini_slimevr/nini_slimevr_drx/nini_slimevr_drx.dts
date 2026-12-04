@@ -6,7 +6,7 @@
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 
 / {
-	model = "NiNi SlimeVR DRX nRF52833 Receiver";
+	model = "NiNi SlimeVR nRF52833 Receiver";
 	compatible = "nini_slimevr_drx";
 
 	chosen {
@@ -20,35 +20,21 @@
 		zephyr,ieee802154 = &ieee802154;
 	};
 
-	/*
-	 * SE2431L front-end module (U2).
-	 *   CTX (pin 24) <= P0.30 (net TXEN, 1k series resistor)
-	 *   CPS (pin 21) <= P0.29 (net RXEN, 1k series resistor)
-	 *   CSD (pin 20) <= P0.02, held high by the gpio-hog in &gpio0 below
-	 *   ANT_SEL (pin 16) <= P0.28, driven by the antenna-diversity node
-	 *   T/R (pin 6) -> nRF ANT (pin 24)
-	 */
-	nrf_radio_fem: se2431l_fem {
-		compatible = "radio-fem-two-ctrl-pins";
+	nrf_radio_fem: skyFem {
+		compatible = "skyworks,sky66112-11", "generic-fem-two-ctrl-pins";
 		ctx-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>;
-		ctx-settle-time-us = <23>;
+		ctx-settle-time-us = <2>;
 		crx-gpios = <&gpio0 29 GPIO_ACTIVE_HIGH>;
-		crx-settle-time-us = <5>;
-		tx-gain-db = <23>;
+		crx-settle-time-us = <2>;
+		tx-gain-db = <22>;
 		rx-gain-db = <12>;
-	};
-
-	antdiv: antenna-diversity {
-		compatible = "slimevr,antenna-diversity";
-		/* ANT_SEL low selects ANT1, high selects ANT2. */
-		ant-sel-gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
 	};
 
 	leds {
 		compatible = "gpio-leds";
-		status_led: led_status {
+		led0_red: led_0 {
 			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
-			label = "Status LED";
+			label = "Red LED 0";
 		};
 	};
 
@@ -63,7 +49,8 @@
 
 	aliases {
 		sw0 = &button0;
-		led0 = &status_led;
+		led0 = &led0_red;
+		led0-red = &led0_red;
 		watchdog0 = &wdt0;
 	};
 };
@@ -84,20 +71,8 @@
 	status = "okay";
 };
 
-/*
- * P0.02 drives SE2431L CSD (pin 20). CSD must stay high: with CSD low the FEM
- * sits in sleep and neither the PA nor the LNA path is connected. MPSL only
- * drives the CTX/CPS pins, so this pin is hogged high during boot.
- */
 &gpio0 {
 	status = "okay";
-
-	csd_hog: csd-hog {
-		gpio-hog;
-		gpios = <2 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "SE2431L CSD";
-	};
 };
 
 &gpio1 {

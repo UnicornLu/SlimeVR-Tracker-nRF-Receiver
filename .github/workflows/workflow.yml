@@ -225,8 +225,8 @@ jobs:
                   {boardname: "nekonya_uf2/nrf52833", filename: "SlimeNRF_NekoNya_Receiver"},
                   {boardname: "nini_slimevr_uf2/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_Receiver"},
                   {boardname: "nini_slimevr_uf2/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_Receiver_DataCollect_CDC", with_data_collect_cdc: true},
-                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver", assert_antdiv: true},
-                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver_DataCollect_CDC", with_data_collect_cdc: true, assert_antdiv: true},
+                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver", assert_fem: true},
+                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver_DataCollect_CDC", with_data_collect_cdc: true, assert_fem: true},
                   {boardname: "dawnrx_2_uf2/nrf52833", filename: "SlimeNRF_Dawn_Tracker_Receiver_2"},
                   {boardname: "dawnrx_2_uf2/nrf52833", filename: "SlimeNRF_Dawn_Tracker_Receiver_2_DataCollect_CDC", with_data_collect_cdc: true},
                   {boardname: "foxdongle33_uf2/nrf52833", filename: "SlimeNRF_FoxDongle33_Receiver"},
@@ -345,7 +345,7 @@ jobs:
               -DBOARD_ROOT=../"$REPO_DIR" \
               "${EXTRA_CMAKE_ARGS[@]}"
 
-          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ]; then
+          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ] || [ "${{ matrix.boards.assert_fem }}" = "true" ]; then
             # The build may be sysbuild (application image under build/<app>/zephyr)
             # or plain (build/zephyr), so collect every candidate and report them all.
             mapfile -t configs < <(find "$REPO_DIR/build" -name ".config" -type f 2>/dev/null)
@@ -355,20 +355,24 @@ jobs:
               echo "--- $c"
               grep -E "^#? ?CONFIG_(MPSL|MPSL_FEM|ANT_DIV|RADIO_TX_POWER)" "$c" || true
             done
+            required="CONFIG_MPSL_FEM_SIMPLE_GPIO=y"
+            if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ]; then
+              required="$required CONFIG_ANT_DIV=y"
+            fi
             ok=0
             for c in "${configs[@]}"; do
-              if grep -q "^CONFIG_MPSL_FEM_SIMPLE_GPIO=y$" "$c" && grep -q "^CONFIG_ANT_DIV=y$" "$c"; then
+              found=1
+              for sym in $required; do
+                grep -q "^$sym$" "$c" || found=0
+              done
+              if [ "$found" = "1" ]; then
                 ok=1
               fi
             done
             if [ "$ok" != "1" ]; then
-              echo "Error: no .config has both CONFIG_MPSL_FEM_SIMPLE_GPIO=y and CONFIG_ANT_DIV=y" >&2
+              echo "Error: no .config has all of: $required" >&2
               exit 1
             fi
-          fi
-                exit 1
-              fi
-            done
           fi
 
           for ext in uf2 hex; do
