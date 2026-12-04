@@ -1,3 +1,6 @@
+#if defined(CONFIG_RELAY)
+#include "connection/relay_protocol.h"
+#endif
 /*
 	SlimeVR Code is placed under the MIT license
 	Copyright (c) 2025 SlimeVR Contributors
@@ -33,6 +36,7 @@
 #include <zephyr/logging/log_ctrl.h>
 #include <zephyr/sys/util.h>
 #include "connection/esb.h"
+#include "connection/auto_channel.h"
 #include "console_send.h"
 #include "data_collect.h"
 #include "esb_ota.h"
@@ -88,15 +92,16 @@ static const struct device *const console_uart_dev =
 	DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
 static struct console_input_state console_input;
 static struct k_thread console_thread_id;
-static K_THREAD_STACK_DEFINE(console_thread_stack, 1024);
+static K_THREAD_STACK_DEFINE(console_thread_stack, 2048);
 static bool console_thread_started;
-K_MSGQ_DEFINE(console_line_msgq, sizeof(struct console_line_message),
-	      CONSOLE_LINE_QUEUE_DEPTH, 4);
+static char __noinit __aligned(4)
+	_k_fifo_buf_console_line_msgq[CONSOLE_LINE_QUEUE_DEPTH * sizeof(struct console_line_message)];
+static STRUCT_SECTION_ITERABLE(k_msgq, console_line_msgq) =
+	Z_MSGQ_INITIALIZER(console_line_msgq, _k_fifo_buf_console_line_msgq,
+			   sizeof(struct console_line_message), CONSOLE_LINE_QUEUE_DEPTH);
 
 static void console_thread(void);
 static void console_uart_irq(const struct device *dev, void *user_data);
-
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
 
 static const char *meows[] = {
 	"Mew", "Meww", "Meow", "Meow meow", "Mrrrp", "Mrrf", "Mreow", "Mrrrow", "Mrrr", "Purr",
@@ -119,6 +124,109 @@ static void print_meow(void)
 	uint8_t suffix = ticks % ARRAY_SIZE(meow_suffixes);
 
 	printk("%s%s%s\n", meows[meow], meow_punctuations[punctuation], meow_suffixes[suffix]);
+}
+
+static void print_channelauto_exclusions(uint64_t excluded)
+{
+	bool any = false;
+	for (unsigned ch = 0; ch <= 88; ch += 2) {
+		if ((excluded & (UINT64_C(1) << (ch / 2))) != 0) {
+			printk(" %u", ch);
+			any = true;
+		}
+	}
+	if (!any) {
+		printk(" none observed");
+	}
+	printk("\n");
+}
+
+static void print_channelauto_energy(const char *name,
+				    const struct auto_channel_energy_status *energy)
+{
+	printk("  %s: ", name);
+	if (energy->peak < 0 || energy->quiet_floor < 0) {
+		printk("invalid");
+	} else {
+		printk("peak=-%d dBm quiet-floor=-%d dBm",
+		       energy->peak, energy->quiet_floor);
+	}
+	printk(" dwell-lower-bound=%u us samples=%u clean-visits=%u attempts=%u\n",
+	       (unsigned)energy->coverage_us, (unsigned)energy->samples,
+	       (unsigned)energy->visits, (unsigned)energy->attempts);
+}
+
+static void print_channelauto_status(void)
+{
+	/* Only the console thread formats this bounded copy; keep it off its stack. */
+	static struct auto_channel_snapshot snapshot;
+	auto_channel_get_snapshot(&snapshot);
+	const char *state = !snapshot.initialized ? "uninitialized/Kconfig-disabled" :
+		snapshot.radio_fault ? "radio fault" :
+		snapshot.entropy_fault ? "entropy fault" :
+		snapshot.interference_latched ? "interference-stopped" :
+		snapshot.enabled ? "active" : "off/pinned";
+	printk("Automatic channel avoidance: %s (snapshot at %lld ms)\n",
+	       state, (long long)snapshot.now_ms);
+	printk("  Receiver %02X%02X%02X%02X%02X%02X HOME=%u generation=%u phase=%s\n",
+	       snapshot.identity[5], snapshot.identity[4], snapshot.identity[3],
+	       snapshot.identity[2], snapshot.identity[1], snapshot.identity[0],
+	       snapshot.home, (unsigned)snapshot.generation,
+	       snapshot.phase ? snapshot.phase : "unavailable");
+	printk("  Recovery required=0x%08X ready=0x%08X recovered=0x%08X missing=0x%08X layout-epoch=%u cap-pending=%s\n",
+	       (unsigned)snapshot.required_mask, (unsigned)snapshot.ready_mask,
+	       (unsigned)snapshot.recovered_mask,
+	       (unsigned)(snapshot.required_mask & ~snapshot.recovered_mask),
+	       snapshot.layout_epoch, snapshot.cap_pending ? "yes" : "no");
+	if (!snapshot.initialized || !snapshot.enabled || snapshot.interference_latched ||
+	    snapshot.radio_fault || snapshot.entropy_fault || snapshot.pairing) {
+		printk("  Broadcast blocked:%s%s%s%s%s%s\n",
+		       !snapshot.initialized ? " uninitialized/Kconfig-disabled" : "",
+		       !snapshot.enabled ? " auto-off/manual-pin" : "",
+		       snapshot.interference_latched ? " interference-stop" : "",
+		       snapshot.radio_fault ? " radio-fault" : "",
+		       snapshot.entropy_fault ? " entropy-fault" : "",
+		       snapshot.pairing ? " pairing" : "");
+	} else {
+		printk("  HOME-only broadcasts eligible; radio busy may defer them.\n");
+	}
+	printk("  Beacon TX attempts=%u local-completions=%u; delivery unknown (no ACK).\n",
+	       (unsigned)snapshot.tx_attempts, (unsigned)snapshot.tx_completed);
+	unsigned fresh = 0;
+	for (unsigned i = 0; i < snapshot.peer_count; i++) {
+		const struct auto_channel_peer_status *peer = &snapshot.peers[i];
+		int64_t age = snapshot.now_ms - peer->last_seen_ms;
+		fresh += peer->fresh;
+		printk("  Peer %02X%02X%02X%02X%02X%02X HOME=%u age=%lld ms observations=%u seq=%u %s\n",
+		       peer->identity[5], peer->identity[4], peer->identity[3],
+		       peer->identity[2], peer->identity[1], peer->identity[0],
+		       peer->home, (long long)age, peer->observations, peer->sequence,
+		       peer->fresh ? "fresh" : "expired");
+	}
+	if (!fresh) {
+		printk("  No fresh peers observed on this HOME; other channels unknown, not vacant.\n");
+	} else {
+		printk("  Other channels remain unknown; HOME beacons do not discover them.\n");
+	}
+	printk("  Current peer exclusions (even channels):");
+	print_channelauto_exclusions(snapshot.excluded);
+	if (snapshot.table_full) {
+		printk("  Fresh peer table full: automatic destinations vetoed.\n");
+	}
+	if (snapshot.decision.valid) {
+		const struct auto_channel_decision_status *decision = &snapshot.decision;
+		printk("  Last decision: %s age=%lld ms HOME=%u target=%u generation=%u\n",
+		       decision->reason ? decision->reason : "unavailable",
+		       (long long)(snapshot.now_ms - decision->time_ms),
+		       decision->home, decision->target, (unsigned)decision->generation);
+		print_channelauto_energy("HOME evidence", &decision->reference);
+		print_channelauto_energy("candidate evidence", &decision->candidate);
+		printk("  Decision-time peer exclusions:");
+		print_channelauto_exclusions(decision->excluded);
+	} else {
+		printk("  No completed energy decision in this HOME/generation.\n");
+	}
+	printk("  Moves use local loss and energy evidence, not identity-based turn-taking.\n");
 }
 
 static void print_help(void)
@@ -152,6 +260,16 @@ static void print_help(void)
 		"  stats                      Toggle detailed packet statistics\n"
 		"  stats <seconds>            Show detailed stats for N seconds\n"
 		"  resetstats                 Reset packet statistics\n"
+#if defined(CONFIG_RELAY)
+		"\n"
+		"Peer relay:\n"
+		"  relay                      Relay coordinator status\n"
+		"  relay diag                 Timing errors and live member leases\n"
+		"  relay auto|on|force|off    Select relay mode; on = auto (boot default)\n"
+		"  relay layout [field value]  Show or persist runtime limits\n"
+		"  relay blockmask <mask> <s> Test: block up to 3 children for at most 60 s\n"
+		"  relay block <id> <pct>     Test: drop pct%% of <id>'s direct uplink (0 = off)\n"
+#endif
 		"\n"
 	);
 
@@ -160,6 +278,8 @@ static void print_help(void)
 		"  channel <0-100>            Set receiver RF channel only\n"
 		"    Example: channel 25       Set receiver to channel 25\n"
 		"  clearchannel               Clear receiver RF channel (use default)\n"
+		"  channelauto <on|off|status> Runtime automatic channel avoidance (off after every reboot)\n"
+		"    Manual channel changes disable avoidance; use channelauto on to enable explicitly\n"
 		"\n"
 	);
 
@@ -169,20 +289,18 @@ static void print_help(void)
 		"\n"
 	);
 
+	printk("Remote Commands:\n");
+	console_print_send_help();
 	printk(
-		"Remote Commands:\n"
-		"  send <id|all> <command>    Send remote command to tracker(s)\n"
-		"    Commands: shutdown, calibrate, 6-side, meow, scan,\n"
-		"              mag <on|off|clear|cal|auto on|auto off>, reboot, clear, dfu [ota],\n"
-		"              channel <0-100>, clearchannel,\n"
-		"              sens <x,y,z|reset|auto <x|y|z> [rev]>,\n"
-		"              reset <zro|acc|bat|mag|tcal|fusion>, ping\n"
+		"    calibrate: zero-bias; calibrate acc: accelerometer (18 orientations)\n"
+		"    6-side: historical alias for calibrate acc\n"
 	);
 
 	printk(
 		"    Examples:\n"
 		"      send 0 shutdown          Shutdown tracker 0\n"
-		"      send all calibrate       Calibrate all active trackers\n"
+		"      send all calibrate       Zero-bias calibration on all active trackers\n"
+		"      send 0 calibrate acc     Accelerometer calibration (18 orientations)\n"
 		"      send 1 meow              Make tracker 1 meow\n"
 		"      send 2 reboot            Reboot tracker 2\n"
 		"      send 0 sens 1.0,1.0,1.0  Set sensitivity for tracker 0\n"
@@ -190,6 +308,10 @@ static void print_help(void)
 		"      send all sens reset      Reset sensitivity for all\n"
 		"      send 1 reset zro         Reset ZRO calibration on tracker 1\n"
 		"      send all ping            Ping all active trackers\n"
+		"      send all wom enter      Request WOM now (accepted does not mean asleep)\n"
+		"      send 0 wom timeout      Query normal WOM timeout in minutes\n"
+		"      send all wom timeout 10 Set normal timeout (1-35791 minutes)\n"
+		"      send all wom timeout 0  Clear saved override; restore firmware default\n"
 	);
 
 	printk(
@@ -211,12 +333,14 @@ static void print_help(void)
 
 	printk(
 		"Other:\n"
+#ifdef CONFIG_DATA_COLLECT
 		"  collect <id>               Start raw sensor data collection from tracker\n"
 		"  collectall <rate_hz>       Start batch raw data collection from all paired trackers\n"
-		"  collectmeta <id> <mask> <chunk>  Request metadata sections (mask 0x01-0x3f, chunk 0-255)\n"
 		"  collect off                Stop data collection\n"
 		"  collectstop                Stop batch data collection\n"
 		"  collect                    Show data collection status\n"
+#endif
+		"  collectmeta <id> <mask> <chunk>  Request metadata sections (mask 0x01-0x3f, chunk 0-255)\n"
 		"  ota                        Show OTA update status\n"
 		"  ota info <id>              Query firmware info from tracker\n"
 		"  ota abort                  Abort active OTA session\n"
@@ -227,7 +351,7 @@ static void print_help(void)
 
 	printk(
 		"Button Functions:\n"
-		"  Short press (1x):          Status check\n"
+		"  Short press (1x):          Request shutdown of all active trackers\n"
 		"  Quick press (2x):          Exit pairing mode\n"
 		"  Quick press (3x):          Enter pairing mode\n"
 		"  Long press (5s):           Clear all pairings\n"
@@ -729,14 +853,6 @@ void console_serial_start(void)
 		return;
 	}
 
-#if defined(CONFIG_DATA_COLLECT) && !defined(CONFIG_DATA_COLLECT_HID)
-	static bool data_collect_initialized;
-	if (!data_collect_initialized) {
-		data_collect_init();
-		data_collect_initialized = true;
-	}
-#endif
-
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
 	if (console_input.active) {
 		k_spin_unlock(&console_input.lock, key);
@@ -813,9 +929,13 @@ static void console_thread(void)
 	const char command_clear[] = "clear";
 	const char command_stats[] = "stats";
 	const char command_health[] = "health";
+#if defined(CONFIG_RELAY)
+	static const char command_relay[] = "relay";
+#endif
 	const char command_resetstats[] = "resetstats";
 	const char command_channel[] = "channel";
 	const char command_clearchannel[] = "clearchannel";
+	const char command_channelauto[] = "channelauto";
 	const char command_rssi_scan[] = "rssi_scan";
 	const char command_send[] = "send";
 	const char command_help[] = "help";
@@ -881,7 +1001,11 @@ static void console_thread(void)
 				printk("Invalid address\n");
 			}
 		} else if (strcmp(argv[0], command_remove) == 0) {
-			rcv_cmd_remove();
+			if (argc != 1) {
+				printk("Usage: remove\n");
+			} else {
+				rcv_cmd_remove();
+			}
 		} else if (strcmp(argv[0], command_list) == 0) {
 			rcv_cmd_list();
 		} else if (strcmp(argv[0], command_reboot) == 0) {
@@ -891,9 +1015,8 @@ static void console_thread(void)
 				rcv_cmd_pair(0);
 				printk("Pairing mode enabled (auto-exit after %d seconds)\n", CONFIG_PAIRING_TIMEOUT);
 			} else {
-				char *endptr;
-				long count = strtol(arg, &endptr, 10);
-				if (*endptr != '\0' || count < 0 || count > 255) {
+				long count;
+				if (!parse_long_bounded(arg, 0, 255, &count)) {
 					printk("Invalid count. Usage: pair [count]\n");
 					printk("  pair       - Pair indefinitely (timeout after %d seconds)\n", CONFIG_PAIRING_TIMEOUT);
 					printk("  pair 4     - Exit after pairing 4 new devices\n");
@@ -912,7 +1035,58 @@ static void console_thread(void)
 		} else if (strcmp(argv[0], command_exit) == 0) {
 			rcv_cmd_exit_pair();
 		} else if (strcmp(argv[0], command_clear) == 0) {
-			rcv_cmd_clear();
+			if (argc != 1) {
+				printk("Usage: clear\n");
+			} else {
+				rcv_cmd_clear();
+			}
+#if defined(CONFIG_RELAY)
+		} else if (strcmp(argv[0], command_relay) == 0) {
+			uint8_t id = 0, pct = 0;
+			if (argc == 2 && strcmp(arg, "layout") == 0) {
+				esb_relay_layout_print();
+			} else if (argc == 2 && strcmp(arg, "diag") == 0) {
+				esb_relay_print_diagnostics();
+			} else if (argc == 4 && strcmp(arg, "layout") == 0) {
+				long value;
+				if (!parse_long_bounded(argv[3], 0, 32768, &value) || esb_relay_layout_set(arg2, value)) {
+					printk(
+						"Relay layout rejected or persistence failed. Use relay layout "
+						"<max_trackers|max_repairs|repair_floor|control_repeat_mode|slot_ticks|tps_min|tps_max> <value>\n"
+					);
+				}
+			} else if (argc == 2 && strcmp(arg, "pool") == 0) {
+				esb_relay_print_pool();
+			} else if (argc == 1) {
+				esb_relay_print_status();
+			} else if (argc == 2 && (strcmp(arg, "auto") == 0 || strcmp(arg, "on") == 0)) {
+				esb_relay_set_mode(RELAY_MODE_AUTO);
+				printk("Relay auto\n");
+			} else if (argc == 2 && strcmp(arg, "force") == 0) {
+				esb_relay_set_mode(RELAY_MODE_FORCE);
+				printk("Relay force\n");
+			} else if (argc == 2 && strcmp(arg, "off") == 0) {
+				esb_relay_set_mode(RELAY_MODE_OFF);
+				printk("Relay disabled\n");
+			} else if (argc == 4 && strcmp(arg, "blockmask") == 0) {
+				char *end;
+				unsigned long mask = strtoul(arg2, &end, 0);
+				if (*arg2 && !*end && mask <= UINT16_MAX && parse_u8_arg(arg3, &pct)
+					&& esb_relay_block_mask((uint16_t)mask, pct)) {
+					printk("Direct uplink block mask=0x%04x for %u seconds\n", (unsigned)mask, pct);
+				} else {
+					printk("Usage: relay blockmask <mask: at most 3 children> <seconds: 1..60>\n");
+				}
+			} else if (
+				argc == 4 && strcmp(arg, "block") == 0 && parse_u8_arg(arg2, &id) && id < MAX_TRACKERS
+				&& parse_u8_arg(arg3, &pct) && pct <= 100
+			) {
+				esb_relay_block(id, pct);
+				printk("Direct uplink of tracker %u: %u%% dropped\n", id, pct);
+			} else {
+				printk("Usage: relay [auto|force|off|block <id> <pct>]\n");
+			}
+#endif
 		} else if (strcmp(argv[0], command_health) == 0) {
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 			esb_print_health_snapshot();
@@ -928,9 +1102,8 @@ static void console_thread(void)
 					printk("Detailed stats disabled\n");
 				}
 			} else {
-				char *endptr;
-				long duration = strtol(arg, &endptr, 10);
-				if (*endptr != '\0' || duration < 0 || duration > 86400) {
+				long duration;
+				if (!parse_long_bounded(arg, 0, 86400, &duration)) {
 					printk("Invalid duration. Usage: stats [seconds]\n");
 					printk("  stats       - Toggle detailed stats on/off\n");
 					printk("  stats 30    - Show detailed stats for 30 seconds\n");
@@ -948,8 +1121,18 @@ static void console_thread(void)
 			}
 		} else if (strcmp(argv[0], command_resetstats) == 0) {
 			rcv_cmd_resetstats();
+		} else if (strcmp(argv[0], command_channelauto) == 0) {
+			if (arg2 || (arg && strcmp(arg, "on") != 0 &&
+				     strcmp(arg, "off") != 0 && strcmp(arg, "status") != 0)) {
+				printk("Usage: channelauto <on|off|status>\n");
+			} else {
+				if (arg && strcmp(arg, "status") != 0) {
+					auto_channel_set_enabled(strcmp(arg, "on") == 0);
+				}
+				print_channelauto_status();
+			}
 		} else if (strcmp(argv[0], command_rssi_scan) == 0) {
-			/* Same busy gate as HID; avoids concurrent esb_deinitialize. */
+			/* Use the same radio-operation busy gate as HID. */
 			uint8_t st = rcv_cmd_rssi_scan();
 			if (st == RCV_HID_ST_EBUSY) {
 				printk("RSSI scan already in progress\n");
@@ -961,18 +1144,22 @@ static void console_thread(void)
 				printk("Usage: channel <0-100>\n");
 				printk("Example: channel 25 - Set receiver RF channel to 25 (local only)\n");
 			} else {
-				char *endptr;
-				long channel = strtol(arg, &endptr, 10);
-
-				if (*endptr != '\0' || channel < 0 || channel > 100) {
+				long channel;
+				if (!parse_long_bounded(arg, 0, 100, &channel)) {
 					printk("Invalid channel. Must be a number between 0 and 100.\n");
 				} else if (rcv_cmd_channel_set((uint8_t)channel) == RCV_HID_ST_OK) {
 					printk("Receiver RF channel set to %d (local only)\n", (int)channel);
+				} else {
+					printk("Receiver RF channel change failed or radio is busy\n");
 				}
 			}
 		} else if (strcmp(argv[0], command_clearchannel) == 0) {
-			rcv_cmd_channel_clear();
-			printk("Receiver RF channel cleared (local only)\n");
+			uint8_t st = rcv_cmd_channel_clear();
+			if (st == RCV_HID_ST_OK) {
+				printk("Receiver RF channel cleared (local only)\n");
+			} else {
+				printk("Receiver RF channel clear failed (status %u)\n", st);
+			}
 		} else if (strcmp(argv[0], command_send) == 0) {
 			console_handle_send(arg, arg2, arg3, arg4, arg5);
 		}
@@ -1006,8 +1193,15 @@ static void console_thread(void)
 			uint8_t rate;
 			if (!arg || !parse_u8_arg(arg, &rate)) {
 				printk("Invalid rate. Must be 0-255 Hz.\n");
-			} else if (rcv_cmd_collect_batch_start(rate) == RCV_HID_ST_OK) {
-				printk("Batch data collection started at %u Hz\n", rate);
+			} else {
+				uint8_t st = rcv_cmd_collect_batch_start(rate);
+				if (st == RCV_HID_ST_OK) {
+					printk("Batch data collection started at %u Hz\n", rate);
+				} else if (st == RCV_HID_ST_ENOENT) {
+					printk("No paired trackers for batch data collection\n");
+				} else {
+					printk("Batch data collection failed (status %u)\n", st);
+				}
 			}
 #else
 			printk("Data collection not available (build with CONFIG_DATA_COLLECT=y)\n");
@@ -1040,14 +1234,18 @@ static void console_thread(void)
 					printk("Data collection is not active\n");
 				}
 			} else if (arg) {
-				char *endptr = NULL;
-				unsigned long id = strtoul(arg, &endptr, 10);
-				if (endptr != arg && *endptr == '\0' && id < 255) {
-					if (rcv_cmd_collect_start((uint8_t)id) == RCV_HID_ST_OK) {
+				uint8_t id;
+				if (parse_u8_arg(arg, &id) && id < MAX_TRACKERS) {
+					uint8_t st = rcv_cmd_collect_start(id);
+					if (st == RCV_HID_ST_OK) {
 						printk("Data collection started for tracker %u\n", (unsigned)id);
 						printk("Test mode enabled on tracker (prevents sleep)\n");
 						printk("Non-target trackers will receive SHUTDOWN\n");
 						printk("Use 'collect off' to stop\n");
+					} else if (st == RCV_HID_ST_ENOENT) {
+						printk("Tracker %u is not paired\n", id);
+					} else {
+						printk("Data collection failed (status %u)\n", st);
 					}
 				} else {
 					printk("Invalid tracker ID: %s\n", arg);
