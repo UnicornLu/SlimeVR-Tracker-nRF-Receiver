@@ -1,0 +1,22 @@
+# Copyright (c) 2026 SlimeVR Contributors
+# SPDX-License-Identifier: MIT
+
+description: |
+  SlimeVR receiver antenna diversity control.
+
+  Drives the SE2431L ANT_SEL pin, which selects between the two antenna
+  ports: low selects ANT1, high selects ANT2. Antenna selection is
+  independent of the PA/LNA mode pins, so the FEM itself stays on the
+  MPSL FEM path.
+
+compatible: "slimevr,antenna-diversity"
+
+include: base.yaml
+
+properties:
+  ant-sel-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      GPIO wired to the SE2431L ANT_SEL pin (pin 16). Low enables ANT1,
+      high enables ANT2.

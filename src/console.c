@@ -37,6 +37,7 @@
 #include <zephyr/sys/util.h>
 #include "connection/esb.h"
 #include "connection/auto_channel.h"
+#include "connection/antenna_div.h"
 #include "console_send.h"
 #include "data_collect.h"
 #include "esb_ota.h"
@@ -286,6 +287,18 @@ static void print_help(void)
 	printk(
 		"RSSI / Channel Scan:\n"
 		"  rssi_scan                  Scan RSSI across preferred channels and print a recommendation\n"
+		"\n"
+	);
+
+	printk(
+		"Antenna Diversity (SE2431L ANT_SEL):\n"
+		"  antdiv [status|ant1|ant2|alt|off|reset]\n"
+		"    status                    Show per-tracker RSSI and losses for ANT1 vs ANT2\n"
+		"    ant1 | ant2               Lock one antenna\n"
+		"    alt                       Alternate antenna every ANT_DIV_ALT_PACKETS frames\n"
+		"    off                       Stop measuring (ANT1)\n"
+		"    reset                     Clear statistics\n"
+		"    (requires CONFIG_ANT_DIV=y)\n"
 		"\n"
 	);
 
@@ -937,6 +950,7 @@ static void console_thread(void)
 	const char command_clearchannel[] = "clearchannel";
 	const char command_channelauto[] = "channelauto";
 	const char command_rssi_scan[] = "rssi_scan";
+	const char command_antdiv[] = "antdiv";
 	const char command_send[] = "send";
 	const char command_help[] = "help";
 
@@ -1138,6 +1152,29 @@ static void console_thread(void)
 				printk("RSSI scan already in progress\n");
 			} else if (st == RCV_HID_ST_STARTED) {
 				printk("RSSI scan started\n");
+			}
+		} else if (strcmp(argv[0], command_antdiv) == 0) {
+			if (!antenna_div_available()) {
+				printk("Antenna diversity unavailable: %s\n", antenna_div_unavailable_reason());
+			} else if (!arg || strcmp(arg, "status") == 0) {
+				antenna_div_print_status();
+			} else if (strcmp(arg, "ant1") == 0) {
+				antenna_div_set_mode(ANTENNA_DIV_MODE_LOCK_ANT1);
+				printk("Antenna diversity locked to ANT1\n");
+			} else if (strcmp(arg, "ant2") == 0) {
+				antenna_div_set_mode(ANTENNA_DIV_MODE_LOCK_ANT2);
+				printk("Antenna diversity locked to ANT2\n");
+			} else if (strcmp(arg, "alt") == 0) {
+				antenna_div_set_mode(ANTENNA_DIV_MODE_ALT);
+				printk("Antenna diversity alternating antenna blocks\n");
+			} else if (strcmp(arg, "off") == 0) {
+				antenna_div_set_mode(ANTENNA_DIV_MODE_OFF);
+				printk("Antenna diversity off (ANT1)\n");
+			} else if (strcmp(arg, "reset") == 0) {
+				antenna_div_reset_stats();
+				printk("Antenna diversity statistics cleared\n");
+			} else {
+				printk("Usage: antdiv [status|ant1|ant2|alt|off|reset]\n");
 			}
 		} else if (strcmp(argv[0], command_channel) == 0) {
 			if (!arg) {

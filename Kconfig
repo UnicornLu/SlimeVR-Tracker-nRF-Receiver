@@ -59,6 +59,71 @@ config RADIO_TX_POWER
         Radio output power level.
         A lower value may reduce power consumption.
 
+config ANT_DIV
+    bool "SE2431L antenna diversity measurement"
+    depends on MPSL_FEM
+    default n
+    help
+        Measure per-antenna RSSI on a board with an SE2431L FEM whose
+        ANT_SEL pin is wired to a GPIO. ANT_SEL low selects ANT1 and
+        high selects ANT2; antenna selection is independent of the
+        PA/LNA mode pins. This build only observes and rotates the
+        antenna; it does not yet choose an antenna automatically.
+
+choice ANT_DIV_MEASURE_MODE
+    prompt "Antenna measurement rotation"
+    depends on ANT_DIV
+    default ANT_DIV_MODE_WINDOW
+
+config ANT_DIV_MODE_WINDOW
+    bool "Time windows"
+    help
+        Hold one antenna for ANT_DIV_WINDOW_MS, then switch.
+
+config ANT_DIV_MODE_ALT
+    bool "Packet blocks"
+    help
+        Switch antenna after ANT_DIV_ALT_PACKETS accepted frames.
+endchoice
+
+config ANT_DIV_WINDOW_MS
+    int "Antenna window length (ms)"
+    depends on ANT_DIV
+    default 2000
+    range 100 60000
+    help
+        Time each antenna is held in window mode. 2000 ms gives every
+        tracker several TDMA rounds before the switch.
+
+config ANT_DIV_ALT_PACKETS
+    int "Packets per antenna block in packet-block mode"
+    depends on ANT_DIV
+    default 32
+    range 1 4096
+    help
+        Frames received on one antenna before the packet-block mode
+        switches. Keep this well above the number of active trackers so
+        a TDMA round never straddles the switch.
+
+config ANT_DIV_PA_GAIN_DB
+    int "SE2431L PA gain (dB)"
+    depends on ANT_DIV
+    default 23
+    range 0 30
+    help
+        Nominal small-signal gain of the SE2431L PA path. Used to bound
+        the radio TX power so the FEM output stays near the target EIRP.
+
+config ANT_DIV_MAX_NRF_TX_POWER_DBM
+    int "Maximum nRF radio TX power with the SE2431L PA (dBm)"
+    depends on ANT_DIV
+    default 0
+    range -40 8
+    help
+        Maximum CONFIG_RADIO_TX_POWER accepted when the SE2431L PA path
+        is enabled. The PA adds ANT_DIV_PA_GAIN_DB, so keep the radio
+        level low enough for the target EIRP and recalibrate on hardware.
+
 config RADIO_RF_CHANNEL
     int "Radio RF channel"
     default 2

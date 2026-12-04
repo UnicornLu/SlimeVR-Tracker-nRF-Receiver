@@ -50,6 +50,7 @@
 #include "esb_ota.h"
 #include "receiver_ota.h"
 #include "connection/auto_channel.h"
+#include "connection/antenna_div.h"
 #include "tracker_events.h"
 #include "tracker_event_protocol.h"
 #include "connection/tracker_roster.h"
@@ -59,6 +60,11 @@
 #endif
 
 LOG_MODULE_REGISTER(esb_event, LOG_LEVEL_INF);
+
+#if defined(CONFIG_ANT_DIV) && (CONFIG_ANT_DIV_PA_GAIN_DB > 0)
+BUILD_ASSERT(CONFIG_RADIO_TX_POWER <= CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM,
+	     "CONFIG_RADIO_TX_POWER is above CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM; the SE2431L PA would overshoot the calibrated EIRP");
+#endif
 
 //|type    |description
 //|RX  CRC8|pairing
@@ -4574,6 +4580,9 @@ static void esb_execute_composite(const struct esb_payload *payload, uint32_t ev
 		tdma_shadow_observe(tracker_id, TDMA_SHADOW_EVIDENCE_DATA);
 	}
 	/* seq_result: 0=normal, 1=potential loss, 2=out of order, 3=reboot, 4=duplicate */
+	if (seq_result == 0 || seq_result == 1) {
+		antenna_div_note_packet(tracker_id, (int8_t)payload->rssi, seq_result == 1);
+	}
 	if (seq_result == 4) {
 		LOG_WRN("TRK %d: Duplicate composite packet seq=%d, dropped", tracker_id, received_sequence);
 		return; /* duplicate */
@@ -4676,6 +4685,9 @@ static void esb_receive_normal(struct esb_payload *payload, uint32_t event_ticks
 	}
 	// Decide whether to forward the packet based on the sequence check result
 	// seq_result: 0=normal, 1=potential loss, 2=out of order, 3=reboot, 4=duplicate
+	if (seq_result == 0 || seq_result == 1) {
+		antenna_div_note_packet(tracker_id, (int8_t)payload->rssi, seq_result == 1);
+	}
 	if (seq_result == 4) {
 		LOG_DBG("TRK %d: Duplicate packet seq=%d, dropped", tracker_id, received_sequence);
 		// Drop duplicate packet

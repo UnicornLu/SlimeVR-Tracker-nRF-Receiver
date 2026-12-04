@@ -1,0 +1,37 @@
+/*
+ * SE2431L FEM + antenna diversity overlay template.
+ *
+ * Copy into a board devicetree (or pass as an EXTRA_DTC_OVERLAY_FILE).
+ * Replace the placeholder GPIOs with the actual board wiring.
+ *
+ * SE2431L wiring used by this template:
+ *   T/R   (pin 6)  -> nRF radio port, through the matching network
+ *   CTX   (pin 24) -> PA enable, driven by the FEM ctx pin
+ *   CPS   (pin 21) -> LNA enable, driven by the FEM crx pin
+ *   CSD   (pin 20) -> tie to VDD (1.6-3.6 V); CSD low turns both paths off
+ *   ANT_SEL (pin16) -> antenna diversity GPIO below
+ *   ANT1  (pin 15) / ANT2 (pin 13) -> the two antennas
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	nrf_radio_fem: se2431l_fem {
+		compatible = "generic-fem-two-ctrl-pins";
+		ctx-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>; /* CTX: 1 = TX */
+		ctx-settle-time-us = <23>;
+		crx-gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>; /* CPS: 1 = RX LNA */
+		crx-settle-time-us = <5>;
+		tx-gain-db = <23>;
+		rx-gain-db = <12>;
+	};
+
+	antdiv: antenna-diversity {
+		compatible = "slimevr,antenna-diversity";
+		ant-sel-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>; /* 0 = ANT1, 1 = ANT2 */
+	};
+};
+
+&radio {
+	fem = <&nrf_radio_fem>;
+};
