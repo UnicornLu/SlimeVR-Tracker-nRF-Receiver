@@ -50,6 +50,15 @@
 		rx-gain-db = <12>;
 	};
 
+	antdiv: antenna-diversity {
+		/* ANT_SEL (pin 16) selects the active antenna: low = ANT1, high = ANT2.
+		 * Measurement only for now: the receiver records RSSI per antenna and
+		 * does not switch per tracker yet.
+		 */
+		compatible = "slimevr,antenna-diversity";
+		ant-sel-gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
+	};
+
 	leds {
 		compatible = "gpio-leds";
 		led0_red: led_0 {
