@@ -1,0 +1,134 @@
+// Copyright (c) 2026
+// SPDX-License-Identifier: Apache-2.0
+
+/dts-v1/;
+#include <nordic/nrf52833_qdaa.dtsi>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+	model = "NiNi SlimeVR DRX nRF52833 Receiver";
+	compatible = "nini_slimevr_drx";
+
+	chosen {
+		zephyr,console = &cdc_acm_uart;
+		zephyr,shell-uart = &cdc_acm_uart;
+		zephyr,uart-mcumgr = &cdc_acm_uart;
+		zephyr,bt-mon-uart = &cdc_acm_uart;
+		zephyr,bt-c2h-uart = &cdc_acm_uart;
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,ieee802154 = &ieee802154;
+	};
+
+	/*
+	 * SE2431L front-end module (U2).
+	 *   CTX (pin 24) <= P0.30 (net TXEN, 1k series resistor)
+	 *   CPS (pin 21) <= P0.29 (net RXEN, 1k series resistor)
+	 *   CSD (pin 20) <= P0.02, held high by the gpio-hog in &gpio0 below
+	 *   ANT_SEL (pin 16) <= P0.28, driven by the antenna-diversity node
+	 *   T/R (pin 6) -> nRF ANT (pin 24)
+	 */
+	nrf_radio_fem: se2431l_fem {
+		compatible = "radio-fem-two-ctrl-pins";
+		ctx-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>;
+		ctx-settle-time-us = <23>;
+		crx-gpios = <&gpio0 29 GPIO_ACTIVE_HIGH>;
+		crx-settle-time-us = <5>;
+		tx-gain-db = <23>;
+		rx-gain-db = <12>;
+	};
+
+	antdiv: antenna-diversity {
+		compatible = "slimevr,antenna-diversity";
+		/* ANT_SEL low selects ANT1, high selects ANT2. */
+		ant-sel-gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		status_led: led_status {
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+			label = "Status LED";
+		};
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+		button0: button_0 {
+			gpios = <&gpio0 11 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Push button switch 0";
+			zephyr,code = <INPUT_KEY_0>;
+		};
+	};
+
+	aliases {
+		sw0 = &button0;
+		led0 = &status_led;
+		watchdog0 = &wdt0;
+	};
+};
+
+&reg0 {
+	status = "disabled";
+};
+
+&reg1 {
+	regulator-initial-mode = <NRF5X_REG_MODE_LDO>;
+};
+
+&radio {
+	fem = <&nrf_radio_fem>;
+};
+
+&adc {
+	status = "okay";
+};
+
+/*
+ * P0.02 drives SE2431L CSD (pin 20). CSD must stay high: with CSD low the FEM
+ * sits in sleep and neither the PA nor the LNA path is connected. MPSL only
+ * drives the CTX/CPS pins, so this pin is hogged high during boot.
+ */
+&gpio0 {
+	status = "okay";
+
+	csd_hog: csd-hog {
+		gpio-hog;
+		gpios = <2 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "SE2431L CSD";
+	};
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpiote {
+	status = "okay";
+};
+
+&uicr {
+	nfct-pins-as-gpios;
+	gpio-as-nreset;
+};
+
+&ieee802154 {
+	status = "okay";
+};
+
+zephyr_udc0: &usbd {
+	compatible = "nordic,nrf-usbd";
+	status = "okay";
+	cdc_acm_uart: cdc_acm_uart {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
+
+&wdt {
+	status = "okay";
+};
+
+&nfct {
+	status = "disabled";
+};

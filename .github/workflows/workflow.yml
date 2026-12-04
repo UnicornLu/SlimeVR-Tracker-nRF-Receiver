@@ -225,6 +225,8 @@ jobs:
                   {boardname: "nekonya_uf2/nrf52833", filename: "SlimeNRF_NekoNya_Receiver"},
                   {boardname: "nini_slimevr_uf2/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_Receiver"},
                   {boardname: "nini_slimevr_uf2/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_Receiver_DataCollect_CDC", with_data_collect_cdc: true},
+                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver", assert_antdiv: true},
+                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver_DataCollect_CDC", with_data_collect_cdc: true, assert_antdiv: true},
                   {boardname: "dawnrx_2_uf2/nrf52833", filename: "SlimeNRF_Dawn_Tracker_Receiver_2"},
                   {boardname: "dawnrx_2_uf2/nrf52833", filename: "SlimeNRF_Dawn_Tracker_Receiver_2_DataCollect_CDC", with_data_collect_cdc: true},
                   {boardname: "foxdongle33_uf2/nrf52833", filename: "SlimeNRF_FoxDongle33_Receiver"},
@@ -343,7 +345,7 @@ jobs:
               -DBOARD_ROOT=../"$REPO_DIR" \
               "${EXTRA_CMAKE_ARGS[@]}"
 
-          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ]; then
+          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ]; then
             for sym in CONFIG_MPSL_FEM_SIMPLE_GPIO=y CONFIG_ANT_DIV=y; do
               if ! grep -q "^$sym$" "$REPO_DIR/build/zephyr/.config"; then
                 echo "Error: $sym was dropped from .config" >&2

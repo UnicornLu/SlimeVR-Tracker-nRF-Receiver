@@ -1,0 +1,23 @@
+# Copyright (c) 2026
+# SPDX-License-Identifier: Apache-2.0
+
+identifier: nini_slimevr_drx
+name: nini_slimevr_drx
+vendor: slimevr
+type: mcu
+arch: arm
+ram: 128
+flash: 512
+toolchain:
+  - zephyr
+  - gnuarmemb
+  - xtools
+supported:
+  - adc
+  - usb_device
+  - ble
+  - spi
+  - watchdog
+  - counter
+  - netif:openthread
+  - gpio
