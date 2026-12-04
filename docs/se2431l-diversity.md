@@ -68,8 +68,12 @@ Devicetree (see docs/overlays/se2431l-fem.overlay):
 Kconfig (see docs/overlays/se2431l-fem.conf):
 
     CONFIG_MPSL_FEM=y
-    CONFIG_MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT=y
     CONFIG_MPSL_FEM_SIMPLE_GPIO=y
+
+MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT must not appear in a configuration
+file. It has no prompt, Kconfig derives it from the nrf_radio_fem node's
+radio-fem-two-ctrl-pins compatible, and assigning it makes Kconfig abort with
+"is assigned in a configuration file, but is not directly user-configurable".
 
 The template also sets CONFIG_MPSL=y. Every FEM board in this repository does
 the same; CONFIG_MPSL_FEM_ONLY (link MPSL without initializing it) is the

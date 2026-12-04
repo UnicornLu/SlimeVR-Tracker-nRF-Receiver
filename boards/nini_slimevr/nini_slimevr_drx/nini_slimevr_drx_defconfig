@@ -16,7 +16,9 @@ CONFIG_LOG_BACKEND_RTT=y
 # SE2431L front-end module: MPSL drives CTX (P0.30) and CPS (P0.29).
 CONFIG_MPSL=y
 CONFIG_MPSL_FEM=y
-CONFIG_MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT=y
+# MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT has no prompt: Kconfig derives it from
+# the nrf_radio_fem node's radio-fem-two-ctrl-pins compatible. Assigning it in a
+# configuration file is a hard Kconfig error, so leave it to devicetree.
 CONFIG_MPSL_FEM_SIMPLE_GPIO=y
 # Target power at the FEM output; MPSL splits it with the devicetree
 # tx-gain-db (23 dB) so the radio port runs at about -3 dBm.
