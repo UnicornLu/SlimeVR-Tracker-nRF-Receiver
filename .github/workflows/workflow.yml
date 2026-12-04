@@ -212,6 +212,7 @@ jobs:
                   {boardname: "etee_dongle_uf2/nrf52840", filename: "SlimeNRF_etee_Receiver_DataCollect_CDC", with_data_collect_cdc: true},
                   {boardname: "nrf52840dk/nrf52840", filename: "SlimeNRF_nRF52840dk_Receiver"},
                   {boardname: "nrf52840dk/nrf52840", filename: "SlimeNRF_nRF52840dk_Receiver_DataCollect_CDC", with_data_collect_cdc: true},
+                  {boardname: "nrf52840dk/nrf52840", filename: "SlimeNRF_SE2431L_FEM_BuildCheck", with_se2431l_fem: true},
                   {boardname: "styria_r1_uf2/nrf52840", filename: "SlimeNRF_Styria_R1_Receiver"},
                   {boardname: "styria_r1_uf2/nrf52840", filename: "SlimeNRF_Styria_R1_Receiver_DataCollect_CDC", with_data_collect_cdc: true},
                   {boardname: "aerorx_r1_uf2/nrf52840", filename: "SlimeNRF_AeroRX_R1_Receiver"},
@@ -324,6 +325,12 @@ jobs:
               -DEXTRA_DTC_OVERLAY_FILE=boards/data_collect_cdc.overlay
             )
           fi
+          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ]; then
+            EXTRA_CMAKE_ARGS+=(
+              -DEXTRA_CONF_FILE=docs/overlays/se2431l-fem.conf
+              -DEXTRA_DTC_OVERLAY_FILE=docs/overlays/se2431l-fem.overlay
+            )
+          fi
           rm -rf "$REPO_DIR/build"
           west build \
               --board ${{ matrix.boards.boardname }} \
@@ -332,6 +339,15 @@ jobs:
               -- \
               -DBOARD_ROOT=../"$REPO_DIR" \
               "${EXTRA_CMAKE_ARGS[@]}"
+
+          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ]; then
+            for sym in CONFIG_MPSL_FEM_SIMPLE_GPIO=y CONFIG_ANT_DIV=y; do
+              if ! grep -q "^$sym$" "$REPO_DIR/build/zephyr/.config"; then
+                echo "Error: $sym was dropped from .config" >&2
+                exit 1
+              fi
+            done
+          fi
 
           for ext in uf2 hex; do
             src="$REPO_DIR/build/$REPO_DIR/zephyr/zephyr.${ext}"
