@@ -8,6 +8,7 @@
 #include "stub_state.h"
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -65,11 +66,61 @@ void antdiv_stub_reset(void)
 	antdiv_stub.log_len = 0u;
 	antdiv_stub.dropped_logs = 0u;
 	antdiv_stub.log[0] = '\0';
+	antdiv_stub.radio_begin_ret = 0;
+	antdiv_stub.stop_rx_ret = 0;
+	antdiv_stub.start_rx_ret = 0;
+	antdiv_stub.channel_busy = 0;
+	antdiv_stub.pairing_active = 0;
+	antdiv_stub.radio_begin_calls = 0;
+	antdiv_stub.radio_end_calls = 0;
+	antdiv_stub.stop_rx_calls = 0;
+	antdiv_stub.start_rx_calls = 0;
 }
 
 uint32_t k_uptime_get_32(void)
 {
 	return antdiv_stub.now_ms;
+}
+
+/*
+ * ESB radio-operation gate and RX restart, as used by the adaptive mode. The
+ * real implementations live in src/connection/esb.c; these stubs only count
+ * calls and return the injected result.
+ */
+int esb_radio_operation_begin(void)
+{
+	antdiv_stub.radio_begin_calls++;
+
+	return antdiv_stub.radio_begin_ret;
+}
+
+void esb_radio_operation_end(void)
+{
+	antdiv_stub.radio_end_calls++;
+}
+
+int esb_stop_rx(void)
+{
+	antdiv_stub.stop_rx_calls++;
+
+	return antdiv_stub.stop_rx_ret;
+}
+
+int esb_start_rx(void)
+{
+	antdiv_stub.start_rx_calls++;
+
+	return antdiv_stub.start_rx_ret;
+}
+
+bool esb_channel_is_busy(void)
+{
+	return antdiv_stub.channel_busy != 0;
+}
+
+bool esb_pairing_is_active(void)
+{
+	return antdiv_stub.pairing_active != 0;
 }
 
 int printk(const char *fmt, ...)

@@ -760,6 +760,117 @@ static void test_traffic(void)
 	}
 }
 
+/*
+ * Adaptive mode: the real driver decides from its own dwells, so these
+ * scenarios drive a single tracker at 100 Hz and tick the maintenance thread
+ * the way esb_thread does.
+ */
+struct auto_stream {
+	uint8_t tracker;
+	int8_t rssi_ant1;
+	int8_t rssi_ant2;
+};
+
+static void auto_run(const struct auto_stream *stream, uint32_t duration_ms)
+{
+	const uint32_t step_ms = 10u;
+
+	for (uint32_t elapsed = 0; elapsed < duration_ms; elapsed += step_ms) {
+		int8_t rssi = (current_ant == 0u) ? stream->rssi_ant1 : stream->rssi_ant2;
+
+		hw_note(stream->tracker, rssi, false);
+		antdiv_stub.now_ms += step_ms;
+		antenna_div_service();
+	}
+}
+
+static void auto_setup(void)
+{
+	begin(ANTENNA_DIV_MODE_AUTO, 0u);
+	/* begin() only clears the GPIO counter; the radio gate is adaptive-only. */
+	antdiv_stub.radio_begin_ret = 0;
+	antdiv_stub.stop_rx_ret = 0;
+	antdiv_stub.start_rx_ret = 0;
+	antdiv_stub.channel_busy = 0;
+	antdiv_stub.pairing_active = 0;
+	antdiv_stub.radio_begin_calls = 0;
+	antdiv_stub.radio_end_calls = 0;
+	antdiv_stub.stop_rx_calls = 0;
+	antdiv_stub.start_rx_calls = 0;
+	g_misattributed = 0;
+	g_bad_sample_delta = 0;
+	g_bad_loss_delta = 0;
+}
+
+static void test_auto_switches_to_stronger_port(void)
+{
+	printf("\n[auto] ANT2 10 dB stronger: two confirming rounds move ANT_SEL\n");
+	auto_setup();
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
+
+	/* The first round starts 5 s after boot, the second confirms 30 s later. */
+	auto_run(&stream, 40000u);
+
+	CHECK_EQ(current_ant, 1, "switched to ANT2");
+	CHECK_EQ(antdiv_stub.pin_value, 1, "ANT_SEL driven high");
+	CHECK_EQ(auto_switches, 1, "exactly one adopted switch");
+	CHECK_EQ(auto_rounds, 2, "two measurement rounds");
+	CHECK_EQ(auto_last_decision.winner, 2, "last winner is ANT2");
+	CHECK_EQ(auto_last_decision.median_delta_db, -10, "median delta -10 dB");
+	CHECK_EQ(auto_phase, AUTO_PHASE_CHAMPION, "back on the champion track");
+	CHECK_EQ(antdiv_stub.radio_begin_calls, 3, "two rounds: two switches, then in-place adopt");
+	CHECK_EQ(antdiv_stub.stop_rx_calls, 3, "RX stopped for every switch");
+	CHECK_EQ(antdiv_stub.radio_end_calls, 3, "radio gate released again");
+	CHECK_EQ(g_misattributed, 0, "no sample misattributed");
+	CHECK_EQ(g_bad_sample_delta, 0, "one sample counter per frame");
+}
+
+static void test_auto_ignores_small_difference(void)
+{
+	printf("\n[auto] 2 dB difference stays inside the hysteresis\n");
+	auto_setup();
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -66, .rssi_ant2 = -64 };
+
+	auto_run(&stream, 40000u);
+
+	CHECK_EQ(current_ant, 0, "kept ANT1");
+	CHECK_EQ(auto_switches, 0, "no adopted switch");
+	CHECK_EQ(auto_rounds, 2, "two inconclusive rounds");
+	CHECK_EQ(auto_last_decision.winner, 0, "no winner");
+	CHECK_EQ(auto_last_decision.median_delta_db, -2, "median delta -2 dB");
+	CHECK_EQ(antdiv_stub.stop_rx_calls, 4, "RX stopped for each B dwell and each return");
+}
+
+static void test_auto_defers_when_radio_busy(void)
+{
+	printf("\n[auto] radio gate busy: round abandoned, champion kept\n");
+	auto_setup();
+	antdiv_stub.radio_begin_ret = -16; /* -EBUSY */
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
+
+	auto_run(&stream, 10000u);
+
+	CHECK(auto_deferrals > 0);
+	CHECK_EQ(current_ant, 0, "champion kept on ANT1");
+	CHECK_EQ(auto_switches, 0, "no adopted switch");
+	CHECK_EQ(auto_phase, AUTO_PHASE_CHAMPION, "round abandoned");
+	CHECK_EQ(antdiv_stub.stop_rx_calls, 0, "RX never stopped");
+	CHECK_EQ(antdiv_stub.radio_end_calls, 0, "gate never acquired");
+}
+
+static void test_auto_pauses_during_pairing(void)
+{
+	printf("\n[auto] pairing owns the radio: no measurement round starts\n");
+	auto_setup();
+	antdiv_stub.pairing_active = 1;
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
+
+	auto_run(&stream, 20000u);
+
+	CHECK_EQ(auto_rounds, 0, "no round while pairing");
+	CHECK_EQ(current_ant, 0, "antenna untouched");
+	CHECK_EQ(antdiv_stub.radio_begin_calls, 0, "radio never touched");
+}
 int main(void)
 {
 	printf("antenna_div hardware simulator (real src/connection/antenna_div.c + stub)\n");
@@ -780,6 +891,10 @@ int main(void)
 	test_status_delta_sign();
 	test_status_no_samples();
 	test_traffic();
+	test_auto_switches_to_stronger_port();
+	test_auto_ignores_small_difference();
+	test_auto_defers_when_radio_busy();
+	test_auto_pauses_during_pairing();
 
 	printf("\nSUMMARY checks=%d failures=%d findings=%d\n", g_checks, g_failures,
 	       g_findings);

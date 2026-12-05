@@ -34,6 +34,21 @@ struct antdiv_stub_state {
 	char log[8192];       /* printk()/LOG_* output */
 	size_t log_len;
 	unsigned int dropped_logs;
+
+	/*
+	 * ESB radio-operation gate and RX restart used by the adaptive mode.
+	 * Defaults let a scenario open a switch; a test can inject -EBUSY by
+	 * setting radio_begin_ret, or model a restart failure with stop/start.
+	 */
+	int radio_begin_ret;
+	int stop_rx_ret;
+	int start_rx_ret;
+	int channel_busy;
+	int pairing_active;
+	int radio_begin_calls;
+	int radio_end_calls;
+	int stop_rx_calls;
+	int start_rx_calls;
 };
 
 extern struct antdiv_stub_state antdiv_stub;

@@ -47,6 +47,16 @@ HW_DEFS = [
     "-DCONFIG_ANT_DIV=1",
     "-DCONFIG_ANT_DIV_WINDOW_MS=2000",
     "-DCONFIG_ANT_DIV_ALT_PACKETS=32",
+    # Adaptive-mode defaults copied from Kconfig so the sim builds the same
+    # numbers the firmware ships with.
+    "-DCONFIG_ANT_DIV_AUTO_DWELL_MS=600",
+    "-DCONFIG_ANT_DIV_AUTO_PERIOD_MS=30000",
+    "-DCONFIG_ANT_DIV_AUTO_COOLDOWN_MS=15000",
+    "-DCONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT=100",
+    "-DCONFIG_ANT_DIV_AUTO_MIN_SAMPLES=16",
+    "-DCONFIG_ANT_DIV_AUTO_HYSTERESIS_DB=3",
+    "-DCONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS=2",
+    "-DCONFIG_ANT_DIV_AUTO_MAJORITY_PCT=60",
 ]
 
 POLICY_C = str(SRC / "antenna_div_policy.c")
