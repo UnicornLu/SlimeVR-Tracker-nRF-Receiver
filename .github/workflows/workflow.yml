@@ -7,6 +7,7 @@ on:
     branches:
       - dev
       - main
+      - se2431l-antdiv
   create:
   workflow_dispatch:
 
