@@ -41,7 +41,7 @@ DRX 板接线（原理图已确认）：
 - 设备树给 radio 挂 FEM 节点，compatible 必须是 NCS 3.4 的 **radio-fem-two-ctrl-pins**。旧 Zephyr 的 generic-fem-two-ctrl-pins 在 NCS 3.4 里没有 binding，写了不生效。
 - 选中依赖是自动的：subsys/mpsl/fem/Kconfig 里 `MPSL_FEM_ANY_SUPPORT default $(dt_nodelabel_enabled,nrf_radio_fem)` 让 CONFIG_MPSL_FEM 自动开；`MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT` 由 compatible 推导（无 prompt），再让 MPSL_FEM_SIMPLE_GPIO 可用。所以板级只需要 CONFIG_MPSL_FEM_SIMPLE_GPIO=y。
 - simple-GPIO 只读 ctx-gpios、crx-gpios、ctx-settle-time-us、crx-settle-time-us、tx-gain-db、rx-gain-db。只有两根脚，所以 CSD 要另外处理（见第 3 节）。
-- **CONFIG_RADIO_TX_POWER 是 FEM 输出端的目标功率（dBm），不是 nRF 寄存器编码。** sdk-nrf v3.4 的 subsys/esb/esb.c 调 `mpsl_fem_tx_power_split()`，按 DT 的 tx-gain-db 拆成 nRF radio 电平加 PA 控制值，再写 `nrf_radio_txpower_set()`。RADIO_TX_POWER=20 配 tx-gain-db=23 约等于 nRF 端口 -3 dBm 加 PA 23 dB 得到 20 dBm 输出。
+- **CONFIG_RADIO_TX_POWER 是 FEM 输出端的目标功率（dBm），不是 nRF 寄存器编码。** sdk-nrf v3.4 的 subsys/esb/esb.c 调 `mpsl_fem_tx_power_split()`，按 DT 的 tx-gain-db 拆成 nRF radio 电平加 PA 控制值，再写 `nrf_radio_txpower_set()`。RADIO_TX_POWER=24 配 tx-gain-db=23 约等于 nRF 端口 +1 dBm 加 PA 23 dB 得到 24 dBm 目标（3.3 V 供电时 PA 实际饱和在 22–23 dBm）。
 
 ## 3. 三个必须知道的约束
 
@@ -784,12 +784,16 @@ config ANT_DIV_MAX_NRF_TX_POWER_DBM
 config ANT_DIV_MAX_FEM_OUTPUT_DBM
     int "Maximum SE2431L output power (dBm)"
     depends on ANT_DIV
-    default 20
-    range -40 24
+    default 24
+    range -40 30
     help
-        Regulatory ceiling for the FEM output. 20 dBm keeps the design
-        inside the EU 20 dBm EIRP limit; the SE2431L can deliver up to
-        24 dBm but that needs a licence.
+        Ceiling for the FEM output target. The SE2431L PA is rated
+        24 dBm at 3.6 V and about 22.5 dBm at 3.3 V, so 24 dBm is the
+        sane maximum; asking for more only saturates the PA. prj.conf
+        sets 30 dBm for the AT2401C boards, so a FEM board without
+        docs/overlays/se2431l-fem.conf fails the build here instead of
+        overdriving the PA. 24 dBm needs a licence; the EU 20 dBm EIRP
+        limit applies to unlicensed use.
 ```
 
 ### 5.7 esb.c 的编译期断言（插在 `#include "system/clock_control.h"` 之后）
@@ -960,7 +964,7 @@ antenna_div_note_packet(0U, (int8_t)rx_payload.rssi, ping_failures > 0);
 		ctx-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>;
 		ctx-settle-time-us = <23>;
 		crx-gpios = <&gpio0 29 GPIO_ACTIVE_HIGH>;
-		crx-settle-time-us = <5>;
+		crx-settle-time-us = <10>;
 		tx-gain-db = <23>;
 		rx-gain-db = <12>;
 	};
@@ -1287,7 +1291,7 @@ supported:
 		ctx-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>; /* CTX: 1 = TX */
 		ctx-settle-time-us = <23>;
 		crx-gpios = <&gpio0 29 GPIO_ACTIVE_HIGH>; /* CPS: 1 = RX LNA */
-		crx-settle-time-us = <5>;
+		crx-settle-time-us = <10>;
 		tx-gain-db = <23>;
 		rx-gain-db = <12>;
 	};
@@ -1329,12 +1333,13 @@ CONFIG_ANT_DIV_WINDOW_MS=2000
 
 # CONFIG_RADIO_TX_POWER is the target power at the FEM output. MPSL splits
 # it into a radio level plus PA control via the devicetree tx-gain-db.
-# 20 dBm keeps the target inside the EU 20 dBm EIRP limit; the radio port
-# then runs at about -3 dBm. Calibrate on hardware.
-CONFIG_RADIO_TX_POWER=20
+# 24 dBm is the SE2431L PA limit; the radio port then runs at about +1 dBm
+# (inside the nRF52 +8 dBm maximum). 3.3 V supply saturates near 22-23 dBm.
+# Calibrate on hardware.
+CONFIG_RADIO_TX_POWER=24
 CONFIG_ANT_DIV_PA_GAIN_DB=23
 CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM=8
-CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM=20
+CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM=24
 ```
 
 ## 6. 移植 checklist
@@ -1344,7 +1349,7 @@ CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM=20
 3. 板级 DTS：加 FEM 节点、antdiv 节点、`&radio { fem = ... }`、CSD gpio-hog；把占用 P0.28/29/30/P0.02 的外设（SPI/I2C/PWM pinctrl）删掉或改脚。
 4. defconfig：CONFIG_MPSL_FEM=y、CONFIG_MPSL_FEM_SIMPLE_GPIO=y、CONFIG_ANT_DIV=y。不要写 MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT（无 prompt，写了也被忽略）。
 
-5. 标定 TX 功率。CONFIG_RADIO_TX_POWER 是 FEM 输出目标；20 dBm 输出约需 nRF -3 dBm，配 tx-gain-db=23 自洽。第 5.7 节两条 BUILD_ASSERT 会挡住超限配置。
+5. 标定 TX 功率。CONFIG_RADIO_TX_POWER 是 FEM 输出目标；24 dBm 目标约需 nRF +1 dBm，配 tx-gain-db=23 自洽。第 5.7 节两条 BUILD_ASSERT 会挡住超限配置。
 6. 接 console 命令（第 5.8 节）与 esb 喂数据（第 5.7 节）。没有 TDMA 的固件可以简化 tracker 维度。
 7. CI：矩阵加新板一行，或给已有板用 `-DEXTRA_DTC_OVERLAY_FILE=docs/overlays/se2431l-fem.overlay` 与 `-DEXTRA_CONF_FILE=docs/overlays/se2431l-fem.conf` 做叠加构建。
 
@@ -1357,6 +1362,9 @@ CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM=20
 ### 7.2 运行期
 - `antdiv status` 打印模式、当前天线、每个 tracker 两根天线的 RSSI、采样数、丢包数、差值。
 - 子命令：ant1、ant2、window、alt、off、reset。
+- `set_ant_A` / `set_ant_B` 直接锁到某一根天线，`set_ant_auto` 恢复自动轮换；每次 GPIO 电平真正变化都会打印 `ant_now_A` 或 `ant_now_B`。
+- `info` 在原有信息末尾追加 `ant_mode: set_ant_A|set_ant_B|set_ant_auto|set_ant_off`。
+- 本文第 5.8 节内嵌的 console/antenna_div 片段是基础版；`ant_now_*` 打印与 `antenna_div_mode_command_name()` 以分支源码 `src/connection/antenna_div.c`、`src/console.c` 为准。
 - 若打印 Antenna diversity unavailable，说明 DT 没节点、GPIO 没拿到或写 GPIO 失败（失败会锁存到重启）。
 
 ### 7.3 测量方法
@@ -1371,7 +1379,7 @@ CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM=20
 
 ### 7.4 标定
 - LNA 打开后 RSSI 抬高约 12 dB 且更早饱和，绝对 dBm 不可直接信，用两天线差值判断。
-- EIRP：频谱仪或功率计在已知距离测，确认不超过法规上限（EU 20 dBm EIRP）。
+- EIRP：频谱仪或功率计在已知距离测，确认不超过法规上限（EU 非执照 20 dBm EIRP；24 dBm 目标需持照或室内实测）。
 - 灵敏度：关掉 LNA（CPS 拉低走旁路）对比，确认 PA/LNA 真的在工作。
 
 ## 8. 坑（按踩到概率排序）

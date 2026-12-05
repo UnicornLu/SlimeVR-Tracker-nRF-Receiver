@@ -58,7 +58,7 @@ Devicetree (see docs/overlays/se2431l-fem.overlay):
         ctx-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;  /* CTX  */
         crx-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;  /* CPS  */
         ctx-settle-time-us = <23>;
-        crx-settle-time-us = <5>;
+        crx-settle-time-us = <10>;
         tx-gain-db = <23>;
         rx-gain-db = <12>;
     };
@@ -89,21 +89,24 @@ Two details matter:
 
 1. **Settle times.** MPSL's timing knobs are the PA and LNA "time gaps". The
    existing raw-RSSI helper src/connection/rssi_scan_fem.c asserts
-   crx_settle_time_us < 140 us, so the template's 5 us is safe. The AN-1268
+   crx_settle_time_us < 140 us, so the template's 10 us is safe. The AN-1268
    reference design shows the ADF7242 waiting about 23.5 us from PA enable and
    about 192 us from Rx enable; SE2431L itself settles within about 1 us
-   (switch on/off < 1 us, PA rise/fall <= 800 ns), so the nRF-side gap can stay
-   small if the matching network is clean.
+   (switch on/off < 1 us, PA rise/fall <= 800 ns). The DRX board uses 10 us so
+   the LNA is settled even with MPSL FEM timer jitter; the nRF-side gap can
+   stay small if the matching network is clean.
 2. **PA gain and TX power.** CONFIG_RADIO_TX_POWER is the target power at the
    FEM output, not the radio level: the NCS ESB driver passes it to
    mpsl_fem_tx_power_split(), which subtracts the devicetree tx-gain-db and sets
-   both RADIO.TXPOWER and the FEM PA control. A 20 dBm target with a 23 dB PA
-   puts the radio port near -3 dBm.
-   The build-time check in src/connection/esb.c therefore compares
+   both RADIO.TXPOWER and the FEM PA control. A 24 dBm target with a 23 dB PA
+   puts the radio port near +1 dBm; the SE2431L PA itself is rated 24 dBm at
+   3.6 V but only about 22.5 dBm at 3.3 V, so the real output saturates a bit
+   below the target. The build-time checks in src/connection/esb.c compare
    CONFIG_RADIO_TX_POWER - CONFIG_ANT_DIV_PA_GAIN_DB against
-   CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM (default 0 dBm; raise it only after
-   measuring the PA output), so a target the radio cannot reach fails the
-   build instead of silently clamping.
+   CONFIG_ANT_DIV_MAX_NRF_TX_POWER_DBM (default 8 dBm) and
+   CONFIG_RADIO_TX_POWER against CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM (default
+   24 dBm), so a target the radio or the PA cannot reach fails the build
+   instead of silently clamping or overdriving the PA.
    Calibrate on real hardware: PA compression, supply voltage and antenna VSWR
    all shift the usable level.
 
@@ -154,6 +157,10 @@ ANT2 side by side plus the delta:
 An antenna with no samples prints `n/a` instead of 0.0 dBm, and the delta is
 only printed when both sides have samples. The integer q3 EMA has a 3 q3
 (0.375 dB) deadband, well below the 2 dB shadowing of a real link.
+
+The console also accepts `set_ant_A`, `set_ant_B` and `set_ant_auto`. Any real
+GPIO change prints `ant_now_A` / `ant_now_B`, and `info` appends
+`ant_mode: set_ant_A|set_ant_B|set_ant_auto|set_ant_off`.
 
 If a GPIO write ever fails (`gpio_pin_set_dt()` error), the module stops
 sampling and reports `ant-sel GPIO write failed` instead of labelling samples
