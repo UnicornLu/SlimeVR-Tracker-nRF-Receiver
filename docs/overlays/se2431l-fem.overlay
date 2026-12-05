@@ -27,7 +27,7 @@
 		ctx-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>; /* CTX: 1 = TX */
 		ctx-settle-time-us = <23>;
 		crx-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>; /* CPS: 1 = RX LNA */
-		crx-settle-time-us = <5>;
+		crx-settle-time-us = <10>;
 		tx-gain-db = <23>;
 		rx-gain-db = <12>;
 	};

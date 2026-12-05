@@ -132,6 +132,19 @@ config ANT_DIV_MAX_NRF_TX_POWER_DBM
         CONFIG_RADIO_TX_POWER - ANT_DIV_PA_GAIN_DB, and it must stay at
         or below this bound (8 dBm is the nRF52 maximum).
 
+config ANT_DIV_MAX_FEM_OUTPUT_DBM
+    int "Maximum FEM output TX power (dBm)"
+    depends on ANT_DIV
+    default 24
+    range -40 30
+    help
+        Upper bound for CONFIG_RADIO_TX_POWER, the target power at the
+        FEM output. The SE2431L PA is rated 24 dBm at 3.6 V and about
+        22.5 dBm at 3.3 V, so 24 dBm is the sane ceiling; asking for more
+        only saturates the PA. prj.conf sets 30 dBm for the AT2401C
+        boards, so a FEM board that forgets docs/overlays/se2431l-fem.conf
+        stops at compile time instead of overdriving the PA.
+
 config RADIO_RF_CHANNEL
     int "Radio RF channel"
     default 2

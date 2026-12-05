@@ -299,6 +299,8 @@ static void print_help(void)
 		"    alt                       Alternate antenna every ANT_DIV_ALT_PACKETS frames\n"
 		"    off                       Stop measuring (ANT1)\n"
 		"    reset                     Clear statistics\n"
+		"    set_ant_A | set_ant_B      Lock one antenna and print ant_now_<A|B>\n"
+		"    set_ant_auto              Back to automatic switching\n"
 		"    (requires CONFIG_ANT_DIV=y)\n"
 		"\n"
 	);
@@ -952,6 +954,9 @@ static void console_thread(void)
 	const char command_channelauto[] = "channelauto";
 	const char command_rssi_scan[] = "rssi_scan";
 	const char command_antdiv[] = "antdiv";
+	const char command_set_ant_a[] = "set_ant_A";
+	const char command_set_ant_b[] = "set_ant_B";
+	const char command_set_ant_auto[] = "set_ant_auto";
 	const char command_send[] = "send";
 	const char command_help[] = "help";
 
@@ -992,6 +997,9 @@ static void console_thread(void)
 			print_help();
 		} else if (strcmp(argv[0], command_info) == 0) {
 			rcv_cmd_info();
+#if defined(CONFIG_ANT_DIV)
+			printk("ant_mode: %s\n", antenna_div_mode_command_name(antenna_div_get_mode()));
+#endif
 		} else if (strcmp(argv[0], command_uptime) == 0) {
 			rcv_cmd_uptime();
 		} else if (strcmp(argv[0], command_add) == 0) {
@@ -1186,6 +1194,55 @@ static void console_thread(void)
 			}
 #else
 			/* ANT_DIV_WINDOW_MS and friends are undefined when the feature is off. */
+			printk("Antenna diversity is not compiled in (CONFIG_ANT_DIV=y required)\n");
+#endif
+		} else if (strcmp(argv[0], command_set_ant_a) == 0) {
+#if defined(CONFIG_ANT_DIV)
+			if (!antenna_div_available()) {
+				printk("Antenna diversity unavailable: %s\n", antenna_div_unavailable_reason());
+			} else {
+				uint8_t before = antenna_div_current_antenna();
+
+				antenna_div_set_mode(ANTENNA_DIV_MODE_LOCK_ANT1);
+				if (antenna_div_current_antenna() == before) {
+					printk("ant_now_%s\n", before != 0U ? "B" : "A");
+				}
+			}
+#else
+			printk("Antenna diversity is not compiled in (CONFIG_ANT_DIV=y required)\n");
+#endif
+		} else if (strcmp(argv[0], command_set_ant_b) == 0) {
+#if defined(CONFIG_ANT_DIV)
+			if (!antenna_div_available()) {
+				printk("Antenna diversity unavailable: %s\n", antenna_div_unavailable_reason());
+			} else {
+				uint8_t before = antenna_div_current_antenna();
+
+				antenna_div_set_mode(ANTENNA_DIV_MODE_LOCK_ANT2);
+				if (antenna_div_current_antenna() == before) {
+					printk("ant_now_%s\n", before != 0U ? "B" : "A");
+				}
+			}
+#else
+			printk("Antenna diversity is not compiled in (CONFIG_ANT_DIV=y required)\n");
+#endif
+		} else if (strcmp(argv[0], command_set_ant_auto) == 0) {
+#if defined(CONFIG_ANT_DIV)
+			if (!antenna_div_available()) {
+				printk("Antenna diversity unavailable: %s\n", antenna_div_unavailable_reason());
+			} else {
+				uint8_t before = antenna_div_current_antenna();
+
+#if defined(CONFIG_ANT_DIV_MODE_ALT)
+				antenna_div_set_mode(ANTENNA_DIV_MODE_ALT);
+#else
+				antenna_div_set_mode(ANTENNA_DIV_MODE_WINDOW);
+#endif
+				if (antenna_div_current_antenna() == before) {
+					printk("ant_now_%s\n", before != 0U ? "B" : "A");
+				}
+			}
+#else
 			printk("Antenna diversity is not compiled in (CONFIG_ANT_DIV=y required)\n");
 #endif
 		} else if (strcmp(argv[0], command_channel) == 0) {

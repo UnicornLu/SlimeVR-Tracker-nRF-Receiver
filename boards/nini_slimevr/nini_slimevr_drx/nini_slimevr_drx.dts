@@ -45,7 +45,11 @@
 		ctx-gpios = <&gpio0 30 GPIO_ACTIVE_HIGH>;
 		ctx-settle-time-us = <23>;
 		crx-gpios = <&gpio0 29 GPIO_ACTIVE_HIGH>;
-		crx-settle-time-us = <5>;
+		/* RX dwell: the LNA enable (CPS) is raised this long before the
+		 * radio starts receiving. 10 us keeps it settled even with MPSL
+		 * FEM timer jitter; the SE2431L itself is ready in about 1 us.
+		 */
+		crx-settle-time-us = <10>;
 		tx-gain-db = <23>;
 		rx-gain-db = <12>;
 	};

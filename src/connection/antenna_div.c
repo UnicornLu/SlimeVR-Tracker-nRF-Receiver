@@ -70,6 +70,11 @@ static void apply_antenna(uint8_t ant)
 	}
 #endif
 
+	if (target != current_ant) {
+		/* CDC feedback: every real antenna switch reports the new level. */
+		printk("ant_now_%s\n", target != 0U ? "B" : "A");
+	}
+
 	current_ant = target;
 }
 
@@ -128,6 +133,22 @@ uint8_t antenna_div_current_antenna(void)
 enum antenna_div_mode antenna_div_get_mode(void)
 {
 	return ant_mode;
+}
+
+const char *antenna_div_mode_command_name(enum antenna_div_mode mode)
+{
+	switch (mode) {
+	case ANTENNA_DIV_MODE_LOCK_ANT1:
+		return "set_ant_A";
+	case ANTENNA_DIV_MODE_LOCK_ANT2:
+		return "set_ant_B";
+	case ANTENNA_DIV_MODE_WINDOW:
+	case ANTENNA_DIV_MODE_ALT:
+		return "set_ant_auto";
+	case ANTENNA_DIV_MODE_OFF:
+	default:
+		return "set_ant_off";
+	}
 }
 
 void antenna_div_reset_stats(void)

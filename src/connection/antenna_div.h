@@ -17,6 +17,8 @@ bool antenna_div_available(void);
 const char *antenna_div_unavailable_reason(void);
 void antenna_div_set_mode(enum antenna_div_mode mode);
 enum antenna_div_mode antenna_div_get_mode(void);
+/* Console name of a mode: set_ant_A / set_ant_B / set_ant_auto / set_ant_off. */
+const char *antenna_div_mode_command_name(enum antenna_div_mode mode);
 uint8_t antenna_div_current_antenna(void);
 
 /* Called after an accepted ESB frame; gap marks a sequence gap before it. */
@@ -46,6 +48,12 @@ static inline void antenna_div_set_mode(enum antenna_div_mode mode)
 static inline enum antenna_div_mode antenna_div_get_mode(void)
 {
 	return ANTENNA_DIV_MODE_OFF;
+}
+
+static inline const char *antenna_div_mode_command_name(enum antenna_div_mode mode)
+{
+	(void)mode;
+	return "set_ant_off";
 }
 
 static inline uint8_t antenna_div_current_antenna(void)
