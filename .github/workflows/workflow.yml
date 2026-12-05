@@ -225,8 +225,8 @@ jobs:
                   {boardname: "nekonya_uf2/nrf52833", filename: "SlimeNRF_NekoNya_Receiver"},
                   {boardname: "nini_slimevr_uf2/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_Receiver"},
                   {boardname: "nini_slimevr_uf2/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_Receiver_DataCollect_CDC", with_data_collect_cdc: true},
-                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver", assert_antdiv: true},
-                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver_DataCollect_CDC", with_data_collect_cdc: true, assert_antdiv: true},
+                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver", with_antdiv_conf: true, assert_antdiv: true},
+                  {boardname: "nini_slimevr_drx/nrf52833", filename: "SlimeNRF_NiNi_SlimeVR_DRX_Receiver_DataCollect_CDC", with_data_collect_cdc: true, with_antdiv_conf: true, assert_antdiv: true},
                   {boardname: "dawnrx_2_uf2/nrf52833", filename: "SlimeNRF_Dawn_Tracker_Receiver_2"},
                   {boardname: "dawnrx_2_uf2/nrf52833", filename: "SlimeNRF_Dawn_Tracker_Receiver_2_DataCollect_CDC", with_data_collect_cdc: true},
                   {boardname: "foxdongle33_uf2/nrf52833", filename: "SlimeNRF_FoxDongle33_Receiver"},
@@ -323,18 +323,32 @@ jobs:
             echo "Repo dir not found: $REPO_DIR; fallback to SlimeNRF-CI"
             REPO_DIR="SlimeNRF-CI"
           fi
-          EXTRA_CMAKE_ARGS=()
+          # Conf files and DT overlays are accumulated as lists: a board may need
+          # both the data-collect and the FEM fragment, and repeated -D flags
+          # would silently make the last one win.
+          join_list() { local IFS=';'; echo "$*"; }
+          EXTRA_CONF_FILES=()
+          EXTRA_DTC_OVERLAYS=()
           if [ "${{ matrix.boards.with_data_collect_cdc }}" = "true" ]; then
-            EXTRA_CMAKE_ARGS+=(
-              -DEXTRA_CONF_FILE=boards/data_collect_cdc.conf
-              -DEXTRA_DTC_OVERLAY_FILE=boards/data_collect_cdc.overlay
-            )
+            EXTRA_CONF_FILES+=(boards/data_collect_cdc.conf)
+            EXTRA_DTC_OVERLAYS+=(boards/data_collect_cdc.overlay)
           fi
           if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ]; then
-            EXTRA_CMAKE_ARGS+=(
-              -DEXTRA_CONF_FILE=docs/overlays/se2431l-fem.conf
-              -DEXTRA_DTC_OVERLAY_FILE=docs/overlays/se2431l-fem.overlay
-            )
+            EXTRA_CONF_FILES+=(docs/overlays/se2431l-fem.conf)
+            EXTRA_DTC_OVERLAYS+=(docs/overlays/se2431l-fem.overlay)
+          fi
+          # DRX boards already carry the FEM/antdiv nodes in their own DTS, so
+          # they only need the config fragment; the overlay would define them a
+          # second time.
+          if [ "${{ matrix.boards.with_antdiv_conf }}" = "true" ]; then
+            EXTRA_CONF_FILES+=(docs/overlays/se2431l-fem.conf)
+          fi
+          EXTRA_CMAKE_ARGS=()
+          if [ ${#EXTRA_CONF_FILES[@]} -gt 0 ]; then
+            EXTRA_CMAKE_ARGS+=("-DEXTRA_CONF_FILE=$(join_list "${EXTRA_CONF_FILES[@]}")")
+          fi
+          if [ ${#EXTRA_DTC_OVERLAYS[@]} -gt 0 ]; then
+            EXTRA_CMAKE_ARGS+=("-DEXTRA_DTC_OVERLAY_FILE=$(join_list "${EXTRA_DTC_OVERLAYS[@]}")")
           fi
           rm -rf "$REPO_DIR/build"
           west build \
@@ -345,7 +359,7 @@ jobs:
               -DBOARD_ROOT=../"$REPO_DIR" \
               "${EXTRA_CMAKE_ARGS[@]}"
 
-          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ] || [ "${{ matrix.boards.assert_fem }}" = "true" ]; then
+          if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.with_antdiv_conf }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ] || [ "${{ matrix.boards.assert_fem }}" = "true" ]; then
             # The build may be sysbuild (application image under build/<app>/zephyr)
             # or plain (build/zephyr), so collect every candidate and report them all.
             mapfile -t configs < <(find "$REPO_DIR/build" -name ".config" -type f 2>/dev/null)
@@ -356,8 +370,13 @@ jobs:
               grep -E "^#? ?CONFIG_(MPSL|MPSL_FEM|ANT_DIV|RADIO_TX_POWER)" "$c" || true
             done
             required="CONFIG_MPSL_FEM_SIMPLE_GPIO=y"
-            if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ]; then
+            if [ "${{ matrix.boards.with_se2431l_fem }}" = "true" ] || [ "${{ matrix.boards.with_antdiv_conf }}" = "true" ] || [ "${{ matrix.boards.assert_antdiv }}" = "true" ]; then
               required="$required CONFIG_ANT_DIV=y"
+            fi
+            if [ "${{ matrix.boards.with_antdiv_conf }}" = "true" ]; then
+              # prj.conf sets 30 dBm for the AT2401C boards; the DRX board must
+              # land on the 24 dBm FEM ceiling that the extra fragment sets.
+              required="$required CONFIG_RADIO_TX_POWER=24"
             fi
             ok=0
             for c in "${configs[@]}"; do
