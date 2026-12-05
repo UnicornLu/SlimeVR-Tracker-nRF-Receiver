@@ -954,8 +954,8 @@ static void console_thread(void)
 	const char command_channelauto[] = "channelauto";
 	const char command_rssi_scan[] = "rssi_scan";
 	const char command_antdiv[] = "antdiv";
-	const char command_set_ant_a[] = "set_ant_A";
-	const char command_set_ant_b[] = "set_ant_B";
+	const char command_set_ant_a[] = "set_ant_a";
+	const char command_set_ant_b[] = "set_ant_b";
 	const char command_set_ant_auto[] = "set_ant_auto";
 	const char command_send[] = "send";
 	const char command_help[] = "help";
