@@ -129,8 +129,9 @@ Modes:
 
 | Mode | Behaviour |
 | --- | --- |
+| adaptive (default) | Champion antenna plus A/B measurement rounds; switches only on a persistent majority |
 | ant1 / ant2 | Lock one antenna, keep sampling |
-| window (default) | Hold one antenna for CONFIG_ANT_DIV_WINDOW_MS (2000 ms), then switch |
+| window | Manual measurement: hold one antenna for CONFIG_ANT_DIV_WINDOW_MS (2000 ms), then switch |
 | alt | Switch after CONFIG_ANT_DIV_ALT_PACKETS (32) accepted frames |
 | off | Park on ANT1 and stop sampling |
 
@@ -138,9 +139,36 @@ If the antdiv devicetree node is missing or the ANT_SEL GPIO cannot be
 configured, the module reports the reason on the console and records nothing,
 instead of splitting samples between two antennas that never switch.
 
-Switching happens only after a received frame has been processed, in the ESB
-receive path, so the antenna never changes in the middle of a packet. Window
-mode is the default because it spreads each antenna over many TDMA rounds.
+In the manual modes the antenna changes only after a received frame has been
+processed, so it never changes in the middle of a packet. The adaptive mode does
+not rotate in the receive path at all: it runs from the ESB maintenance thread
+(every 100 ms) and reuses the existing radio-operation gate.
+
+1. CHAMPION: stay on the current antenna. A round starts every
+   CONFIG_ANT_DIV_AUTO_PERIOD_MS (30 s) or when the aggregate loss rate over the
+   last 2 s reaches CONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT (100 per mille = 10%),
+   provided CONFIG_ANT_DIV_AUTO_COOLDOWN_MS (15 s) has passed since the last
+   switch.
+2. ROUND_A: measure the champion for CONFIG_ANT_DIV_AUTO_DWELL_MS (600 ms).
+3. ROUND_B: switch to the other port and measure it for the same dwell.
+4. Verdict (`antenna_div_policy_decide`): both ports of a tracker need
+   CONFIG_ANT_DIV_AUTO_MIN_SAMPLES (16) frames; the tracker votes only when one
+   port leads by CONFIG_ANT_DIV_AUTO_HYSTERESIS_DB (3 dB) and the other port's
+   gap-loss rate is not better. Votes are weighted by the pair's sample count,
+   need CONFIG_ANT_DIV_AUTO_MAJORITY_PCT (60%) of the weight, and the median
+   delta must carry the same sign. The challenger must also win
+   CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS (2) consecutive rounds; otherwise the
+   round ends back on the champion.
+5. Switch: acquire the radio gate (a busy gate defers the round and retries every
+   20 ms), `esb_stop_rx()`, bump the rotation so straddling sequence gaps fall
+   into the `amb` column, write ANT_SEL, `esb_start_rx()`, release the gate. If
+   RX cannot be restarted the module latches `ant-sel switch: radio restart
+   failed` and stops switching.
+
+Rounds are skipped while pairing, OTA, raw data collection or any other radio
+operation owns the radio (`esb_channel_is_busy()` / `esb_pairing_is_active()`).
+`esb_rx_discontinuity()` is deliberately not called: a sub-millisecond switch is
+not a deliberate RX blackout.
 
 Statistics: per tracker (up to 16) and per antenna, an RSSI EMA (alpha = 1/8,
 stored as dBm * 8), sample count, sequence-gap count and last RSSI. A sequence
@@ -158,9 +186,15 @@ An antenna with no samples prints `n/a` instead of 0.0 dBm, and the delta is
 only printed when both sides have samples. The integer q3 EMA has a 3 q3
 (0.375 dB) deadband, well below the 2 dB shadowing of a real link.
 
-The console also accepts `set_ant_A`, `set_ant_B` and `set_ant_auto`. Any real
-GPIO change prints `ant_now_A` / `ant_now_B`, and `info` appends
-`ant_mode: set_ant_A|set_ant_B|set_ant_auto|set_ant_off`.
+The console also accepts `set_ant_A`, `set_ant_B` and `set_ant_auto` (`antdiv
+auto` does the same). Any real GPIO change prints `ant_now_A` / `ant_now_B`, and
+`info` appends `ant_mode: set_ant_A|set_ant_B|set_ant_auto|set_ant_off`.
+
+`antdiv status` in adaptive mode adds one line with the phase, champion, last
+winner, valid trackers, support percentage, median delta, round/switch/deferral
+counters and the current aggregate loss rate, e.g.
+
+    auto: phase=champion champion=ANT2 winner=ANT2 valid=3 support=100% median=-6dB rounds=4 switches=1 deferrals=0 loss=0.8%
 
 If a GPIO write ever fails (`gpio_pin_set_dt()` error), the module stops
 sampling and reports `ant-sel GPIO write failed` instead of labelling samples
@@ -199,9 +233,11 @@ Decision rule after collecting data (per tracker, both antennas with at least
 1. Flash a build with the overlay and CONFIG_ANT_DIV=y.
 2. Confirm the console reports "Antenna diversity: enabled"; check the FEM is
    actually active (range increases, current draw rises).
-3. Run antdiv status with trackers at their normal distance; leave window mode
-   on for several minutes with the trackers moving.
-4. Repeat with antdiv ant1 and antdiv ant2 for a static A/B baseline.
+3. Run antdiv status with trackers at their normal distance and leave adaptive
+   mode on for several minutes while the trackers move; watch winner, support,
+   median and the switch counter.
+4. Repeat with antdiv ant1 and antdiv ant2 for a static A/B baseline, and with
+   antdiv window / antdiv alt when you want a plain rotation to compare against.
 5. Compare per-tracker deltas and loss counts; also compare link quality and
    throughput, not just RSSI, because the LNA shifts the RSSI offset (see
    below).

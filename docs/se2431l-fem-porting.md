@@ -385,14 +385,19 @@ static inline void antenna_div_print_status(void)
 
 ### 5.5 antenna_div.c
 
+> 注意：本节内嵌的是引入 SE2431L 时的最小测量版（只有 WINDOW/ALT 轮转）。当前实现
+> 已是自适应选择（ANT_DIV_MODE_AUTO：A/B 两轮测量 + 滞回 + 权重多数 + 连续确认，
+> 切换发生在 esb 维护线程里经 radio 闸门停/启 RX 的空闲段）。移植请以仓库中的
+> `src/connection/antenna_div.c` 为准。
+
 ```c
 /*
  * SE2431L antenna diversity (ANT_SEL) measurement control.
  *
  * ANT_SEL is a plain GPIO on the SE2431L: low selects ANT1, high selects ANT2.
  * The FEM keeps PA/LNA control on its own pins, so MPSL never needs to know
- * about the antenna switch. Measurement only: no adaptive decision is made
- * here yet.
+ * about the antenna switch. This snapshot only measures; the tree version
+ * adds the adaptive decision loop.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -715,7 +720,8 @@ typedef int antenna_div_disabled_unit;
 ### 5.6 根 Kconfig 的 ANT_DIV 块（追加到文件末尾）
 
 ```kconfig
-# SE2431L FEM antenna diversity (measurement only). See docs/se2431l-fem-porting.md.
+# SE2431L FEM antenna diversity (measurement + adaptive selection).
+# See docs/se2431l-fem-porting.md.
 config ANT_DIV
     bool "SE2431L antenna diversity measurement"
     depends on MPSL_FEM
@@ -724,18 +730,26 @@ config ANT_DIV
         Measure per-antenna RSSI on a board with an SE2431L FEM whose
         ANT_SEL pin is wired to a GPIO. ANT_SEL low selects ANT1 and
         high selects ANT2; antenna selection is independent of the
-        PA/LNA mode pins. This build only observes and rotates the
-        antenna; it does not choose an antenna automatically.
+        PA/LNA mode pins. AUTO mode measures both ports in turn and
+        switches only when the gain difference is persistent; WINDOW and
+        ALT remain manual measurement modes.
 
 choice ANT_DIV_MEASURE_MODE
     prompt "Antenna measurement rotation"
     depends on ANT_DIV
-    default ANT_DIV_MODE_WINDOW
+    default ANT_DIV_MODE_AUTO
+
+config ANT_DIV_MODE_AUTO
+    bool "Adaptive (measure both ports, then switch)"
+    help
+        Champion antenna plus periodic or loss-triggered A/B rounds.
+        Keeps the current antenna unless a challenger wins the
+        configured number of rounds by the hysteresis margin.
 
 config ANT_DIV_MODE_WINDOW
-    bool "Time windows"
+    bool "Time windows (manual measurement)"
     help
-        Hold one antenna for ANT_DIV_WINDOW_MS, then switch.
+        Measurement aid: hold one antenna for ANT_DIV_WINDOW_MS, then switch.
 
 config ANT_DIV_MODE_ALT
     bool "Packet blocks"
@@ -749,7 +763,7 @@ config ANT_DIV_WINDOW_MS
     default 2000
     range 100 60000
     help
-        Time each antenna is held in window mode.
+        Time each antenna is held in manual window mode.
 
 config ANT_DIV_ALT_PACKETS
     int "Packets per antenna block in packet-block mode"
@@ -794,6 +808,60 @@ config ANT_DIV_MAX_FEM_OUTPUT_DBM
         docs/overlays/se2431l-fem.conf fails the build here instead of
         overdriving the PA. 24 dBm needs a licence; the EU 20 dBm EIRP
         limit applies to unlicensed use.
+config ANT_DIV_AUTO_DWELL_MS
+    int "Dwell time per antenna in an adaptive round (ms)"
+    depends on ANT_DIV
+    default 600
+    range 200 5000
+    help
+        Time each antenna is measured before the round is judged.
+
+config ANT_DIV_AUTO_PERIOD_MS
+    int "Adaptive re-measurement period (ms)"
+    depends on ANT_DIV
+    default 30000
+    range 2000 600000
+    help
+        Periodic refresh of the champion antenna. Also re-measured
+        earlier when the aggregate loss rate crosses the trigger.
+
+config ANT_DIV_AUTO_COOLDOWN_MS
+    int "Minimum time between adaptive switches (ms)"
+    depends on ANT_DIV
+    default 15000
+    range 0 600000
+
+config ANT_DIV_AUTO_LOSS_TRIGGER_PMT
+    int "Loss-rate trigger for an early round (per mille)"
+    depends on ANT_DIV
+    default 100
+    range 0 1000
+    help
+        0 disables the loss trigger and leaves only the periodic round.
+
+config ANT_DIV_AUTO_MIN_SAMPLES
+    int "Minimum frames per antenna in a round"
+    depends on ANT_DIV
+    default 16
+    range 1 4096
+
+config ANT_DIV_AUTO_HYSTERESIS_DB
+    int "Decision hysteresis (dB)"
+    depends on ANT_DIV
+    default 3
+    range 1 15
+
+config ANT_DIV_AUTO_CONFIRM_ROUNDS
+    int "Rounds a challenger must win before switching"
+    depends on ANT_DIV
+    default 2
+    range 1 10
+
+config ANT_DIV_AUTO_MAJORITY_PCT
+    int "Weighted majority needed to switch (percent)"
+    depends on ANT_DIV
+    default 60
+    range 50 100
 ```
 
 ### 5.7 esb.c 的编译期断言（插在 `#include "system/clock_control.h"` 之后）
@@ -970,7 +1038,7 @@ antenna_div_note_packet(0U, (int8_t)rx_payload.rssi, ping_failures > 0);
 	};
 
 	antdiv: antenna-diversity {
-		/* ANT_SEL low = ANT1, high = ANT2. Measurement only in this build. */
+		/* ANT_SEL low = ANT1, high = ANT2; switched by the adaptive policy. */
 		compatible = "slimevr,antenna-diversity";
 		ant-sel-gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
 	};
@@ -1182,9 +1250,9 @@ CONFIG_SENSOR_MAG_DRIVERS_MINIMAL=y
 CONFIG_MPSL_FEM=y
 CONFIG_MPSL_FEM_SIMPLE_GPIO=y
 
-# Dual antenna measurement on ANT_SEL (P0.28).
+# Adaptive dual antenna selection on ANT_SEL (P0.28); set_ant_A/B still lock manually.
 CONFIG_ANT_DIV=y
-CONFIG_ANT_DIV_MODE_WINDOW=y
+CONFIG_ANT_DIV_MODE_AUTO=y
 CONFIG_ANT_DIV_WINDOW_MS=2000
 
 # generate for adafruit uf2 bootloader flashing
@@ -1326,9 +1394,9 @@ supported:
 CONFIG_MPSL_FEM=y
 CONFIG_MPSL_FEM_SIMPLE_GPIO=y
 
-# ANT_SEL measurement and console command.
+# Adaptive ANT_SEL selection plus the antdiv console command.
 CONFIG_ANT_DIV=y
-CONFIG_ANT_DIV_MODE_WINDOW=y
+CONFIG_ANT_DIV_MODE_AUTO=y
 CONFIG_ANT_DIV_WINDOW_MS=2000
 
 # CONFIG_RADIO_TX_POWER is the target power at the FEM output. MPSL splits
