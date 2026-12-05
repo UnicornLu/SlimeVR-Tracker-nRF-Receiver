@@ -60,30 +60,42 @@ config RADIO_TX_POWER
         A lower value may reduce power consumption.
 
 config ANT_DIV
-    bool "SE2431L antenna diversity measurement"
+    bool "SE2431L antenna diversity"
     depends on MPSL_FEM
     default n
     help
         Measure per-antenna RSSI on a board with an SE2431L FEM whose
         ANT_SEL pin is wired to a GPIO. ANT_SEL low selects ANT1 and
         high selects ANT2; antenna selection is independent of the
-        PA/LNA mode pins. This build only observes and rotates the
-        antenna; it does not yet choose an antenna automatically.
+        PA/LNA mode pins. The adaptive mode measures both antennas in
+        short dwells and switches only when the trackers agree that the
+        other port is better; window/alt/lock stay available for
+        measurement and for manual A/B comparisons.
 
 choice ANT_DIV_MEASURE_MODE
-    prompt "Antenna measurement rotation"
+    prompt "Antenna mode"
     depends on ANT_DIV
-    default ANT_DIV_MODE_WINDOW
+    default ANT_DIV_MODE_AUTO
+
+config ANT_DIV_MODE_AUTO
+    bool "Adaptive (measure both ports, then switch)"
+    help
+        Keep the current antenna (the champion) and re-measure the other
+        port when the periodic re-check is due or when the aggregate
+        loss rate degrades. Both ports get ANT_DIV_AUTO_DWELL_MS, then
+        the per-tracker RSSI deltas are weighted and only a hysteresis
+        sized majority wins. The switch happens with RX stopped, so no
+        TDMA frame is cut in half.
 
 config ANT_DIV_MODE_WINDOW
-    bool "Time windows"
+    bool "Time windows (manual measurement)"
     help
-        Hold one antenna for ANT_DIV_WINDOW_MS, then switch.
+        Keep rotating: hold one antenna for ANT_DIV_WINDOW_MS, then switch.
 
 config ANT_DIV_MODE_ALT
-    bool "Packet blocks"
+    bool "Packet blocks (manual measurement)"
     help
-        Switch antenna after ANT_DIV_ALT_PACKETS accepted frames.
+        Keep rotating: switch antenna after ANT_DIV_ALT_PACKETS accepted frames.
 endchoice
 
 config ANT_DIV_WINDOW_MS
@@ -104,6 +116,84 @@ config ANT_DIV_ALT_PACKETS
         Frames received on one antenna before the packet-block mode
         switches. Keep this well above the number of active trackers so
         a TDMA round never straddles the switch.
+
+config ANT_DIV_AUTO_DWELL_MS
+    int "Adaptive dwell on each antenna (ms)"
+    depends on ANT_DIV
+    default 600
+    range 200 5000
+    help
+        Time spent on the champion and then on the challenger before a
+        verdict. 600 ms spans several TDMA rounds for every tracker while
+        keeping a whole measurement near one second.
+
+config ANT_DIV_AUTO_PERIOD_MS
+    int "Maximum interval between measurements (ms)"
+    depends on ANT_DIV
+    default 30000
+    range 2000 600000
+    help
+        Re-check the other antenna at least this often, even without a
+        loss trigger. The antenna pattern drifts slowly with the body, so
+        a frozen champion is the failure this guards against.
+
+config ANT_DIV_AUTO_COOLDOWN_MS
+    int "Minimum time between antenna switches (ms)"
+    depends on ANT_DIV
+    default 15000
+    range 0 600000
+    help
+        Once a measurement round finished, no new round starts for this
+        long. It bounds the switch rate when the two ports are close.
+
+config ANT_DIV_AUTO_LOSS_TRIGGER_PMT
+    int "Loss-rate measurement trigger (per mille, 0 = off)"
+    depends on ANT_DIV
+    default 100
+    range 0 1000
+    help
+        Start a measurement right away when the aggregate loss rate of
+        the last 2 s exceeds this value. 100 per mille is 10%, high
+        enough that ordinary TDMA jitter does not trigger it.
+
+config ANT_DIV_AUTO_MIN_SAMPLES
+    int "Minimum frames per antenna in a round"
+    depends on ANT_DIV
+    default 16
+    range 1 4096
+    help
+        A tracker only votes when both dwells delivered at least this
+        many frames. With ANT_DIV_AUTO_DWELL_MS=600 and one tracker the
+        dwell carries a few dozen frames.
+
+config ANT_DIV_AUTO_HYSTERESIS_DB
+    int "Switch hysteresis (dB)"
+    depends on ANT_DIV
+    default 3
+    range 1 15
+    help
+        A round only counts as a vote for the other antenna when the
+        per-tracker RSSI difference is at least this large. Equal ports
+        therefore never flap.
+
+config ANT_DIV_AUTO_CONFIRM_ROUNDS
+    int "Rounds needed to confirm a switch"
+    depends on ANT_DIV
+    default 2
+    range 1 10
+    help
+        Consecutive rounds that must name the same challenger before the
+        receiver adopts it. Two rounds reject a one-off fade.
+
+config ANT_DIV_AUTO_MAJORITY_PCT
+    int "Share of voting weight needed to switch (%)"
+    depends on ANT_DIV
+    default 60
+    range 50 100
+    help
+        Support is weighted by the frame count of each tracker. The
+        challenger must reach this share of the total weight, so a single
+        talkative tracker cannot steer the antenna alone.
 
 config ANT_DIV_PA_GAIN_DB
     int "SE2431L PA gain (dB)"

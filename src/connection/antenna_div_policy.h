@@ -21,6 +21,7 @@ enum antenna_div_mode {
 	ANTENNA_DIV_MODE_OFF = 0,
 	ANTENNA_DIV_MODE_LOCK_ANT1,
 	ANTENNA_DIV_MODE_LOCK_ANT2,
+	ANTENNA_DIV_MODE_AUTO,
 	ANTENNA_DIV_MODE_WINDOW,
 	ANTENNA_DIV_MODE_ALT,
 };
@@ -33,6 +34,14 @@ struct antenna_div_tracker {
 	uint16_t losses[ANTENNA_DIV_ANT_COUNT];
 	/* Gaps that straddled an antenna switch: no port can own them. */
 	uint16_t losses_amb;
+	/*
+	 * Accumulators for the current adaptive measurement round. They are
+	 * cleared by antenna_div_policy_begin_round() so a verdict only ever
+	 * looks at traffic received during its own A/B dwells.
+	 */
+	int16_t round_ema_q3[ANTENNA_DIV_ANT_COUNT];
+	uint16_t round_samples[ANTENNA_DIV_ANT_COUNT];
+	uint16_t round_losses[ANTENNA_DIV_ANT_COUNT];
 	uint8_t active_ant;
 	bool seen;
 };
@@ -57,6 +66,28 @@ uint8_t antenna_div_policy_last_ant(const struct antenna_div_stats *stats, uint8
 
 /* dBm * 8 EMA for one antenna, 0 when the antenna has no sample yet. */
 int16_t antenna_div_policy_ema_q3(const struct antenna_div_tracker *tracker, uint8_t ant);
+
+/*
+ * Verdict of one adaptive A/B measurement round.
+ * winner is 1 for ANT1, 2 for ANT2, and 0 when the round is inconclusive.
+ */
+struct antenna_div_decision {
+	uint8_t winner;
+	uint8_t valid_trackers;
+	uint8_t support_pct;
+	int16_t median_delta_db;
+};
+
+/* Clear the per-round accumulators just before the A dwell starts. */
+void antenna_div_policy_begin_round(struct antenna_div_stats *stats);
+
+/*
+ * Compare the finished A dwell against the B dwell and return the antenna the
+ * trackers agree on. Pure integer arithmetic, no Zephyr, no hardware.
+ */
+void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t current_ant,
+			       uint8_t min_samples, uint8_t hysteresis_db,
+			       uint8_t majority_pct, struct antenna_div_decision *out);
 
 const char *antenna_div_mode_name(enum antenna_div_mode mode);
 

@@ -7030,6 +7030,9 @@ static void esb_thread(void)
 
 		channel_change_poll();
 
+		/* Adaptive antenna measurement/switch tick (no-op unless AUTO). */
+		antenna_div_service();
+
 		k_msleep(100);
 	}
 }

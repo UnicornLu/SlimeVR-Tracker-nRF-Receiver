@@ -20,9 +20,10 @@ CONFIG_RADIO_TX_POWER=24
 CONFIG_ANT_DIV_MAX_FEM_OUTPUT_DBM=24
 CONFIG_MPSL_FEM_GENERIC_TWO_CTRL_PINS_SUPPORT=y
 
-# Dual antenna measurement on ANT_SEL (P0.28)
+# Adaptive dual antenna selection on ANT_SEL (P0.28).
+# set_ant_A / set_ant_B / antdiv window|alt still allow manual A/B runs.
 CONFIG_ANT_DIV=y
-CONFIG_ANT_DIV_MODE_WINDOW=y
+CONFIG_ANT_DIV_MODE_AUTO=y
 
 # generate for adafruit uf2 bootloader flashing
 CONFIG_BUILD_OUTPUT_UF2=y

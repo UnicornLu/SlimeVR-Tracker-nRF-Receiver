@@ -292,15 +292,16 @@ static void print_help(void)
 
 	printk(
 		"Antenna Diversity (SE2431L ANT_SEL):\n"
-		"  antdiv [status|ant1|ant2|window|alt|off|reset]\n"
-		"    status                    Show per-tracker RSSI and losses for ANT1 vs ANT2\n"
+		"  antdiv [status|auto|ant1|ant2|window|alt|off|reset]\n"
+		"    status                    Show the adaptive state and ANT1 vs ANT2 stats\n"
+		"    auto                      Adaptive switching: measure both ports, then decide\n"
 		"    ant1 | ant2               Lock one antenna\n"
-		"    window                    Switch antenna every ANT_DIV_WINDOW_MS (default)\n"
-		"    alt                       Alternate antenna every ANT_DIV_ALT_PACKETS frames\n"
+		"    window                    Rotate every ANT_DIV_WINDOW_MS (measurement)\n"
+		"    alt                       Rotate every ANT_DIV_ALT_PACKETS frames\n"
 		"    off                       Stop measuring (ANT1)\n"
-		"    reset                     Clear statistics\n"
+		"    reset                     Clear statistics and restart the decision\n"
 		"    set_ant_A | set_ant_B      Lock one antenna and print ant_now_<A|B>\n"
-		"    set_ant_auto              Back to automatic switching\n"
+		"    set_ant_auto              Back to adaptive switching\n"
 		"    (requires CONFIG_ANT_DIV=y)\n"
 		"\n"
 	);
@@ -1165,11 +1166,15 @@ static void console_thread(void)
 		} else if (strcmp(argv[0], command_antdiv) == 0) {
 #if defined(CONFIG_ANT_DIV)
 			if (argc > 2) {
-				printk("Usage: antdiv [status|ant1|ant2|window|alt|off|reset]\n");
+				printk("Usage: antdiv [status|auto|ant1|ant2|window|alt|off|reset]\n");
 			} else if (!antenna_div_available()) {
 				printk("Antenna diversity unavailable: %s\n", antenna_div_unavailable_reason());
 			} else if (!arg || strcmp(arg, "status") == 0) {
 				antenna_div_print_status();
+			} else if (strcmp(arg, "auto") == 0) {
+				antenna_div_set_mode(ANTENNA_DIV_MODE_AUTO);
+				printk("Antenna diversity adaptive: dwell %d ms, re-check %d ms\n",
+				       CONFIG_ANT_DIV_AUTO_DWELL_MS, CONFIG_ANT_DIV_AUTO_PERIOD_MS);
 			} else if (strcmp(arg, "ant1") == 0) {
 				antenna_div_set_mode(ANTENNA_DIV_MODE_LOCK_ANT1);
 				printk("Antenna diversity locked to ANT1\n");
@@ -1190,7 +1195,7 @@ static void console_thread(void)
 				antenna_div_reset_stats();
 				printk("Antenna diversity statistics cleared\n");
 			} else {
-				printk("Usage: antdiv [status|ant1|ant2|window|alt|off|reset]\n");
+				printk("Usage: antdiv [status|auto|ant1|ant2|window|alt|off|reset]\n");
 			}
 #else
 			/* ANT_DIV_WINDOW_MS and friends are undefined when the feature is off. */
@@ -1233,11 +1238,7 @@ static void console_thread(void)
 			} else {
 				uint8_t before = antenna_div_current_antenna();
 
-#if defined(CONFIG_ANT_DIV_MODE_ALT)
-				antenna_div_set_mode(ANTENNA_DIV_MODE_ALT);
-#else
-				antenna_div_set_mode(ANTENNA_DIV_MODE_WINDOW);
-#endif
+				antenna_div_set_mode(ANTENNA_DIV_MODE_AUTO);
 				if (antenna_div_current_antenna() == before) {
 					printk("ant_now_%s\n", before != 0U ? "B" : "A");
 				}

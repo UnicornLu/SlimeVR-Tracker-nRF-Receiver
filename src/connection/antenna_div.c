@@ -1,10 +1,17 @@
 /*
- * SE2431L antenna diversity (ANT_SEL) measurement control.
+ * SE2431L antenna diversity (ANT_SEL) control.
  *
  * ANT_SEL is a plain GPIO on the SE2431L: low selects ANT1, high selects ANT2.
  * The FEM keeps PA/LNA control on its own pins, so MPSL never needs to know
- * about the antenna switch. Measurement only: no adaptive decision is made
- * here yet.
+ * about the antenna switch.
+ *
+ * The manual modes (window / alt / lock) come from the first measurement build:
+ * they move the switch and record what each port hears. ANTENNA_DIV_MODE_AUTO
+ * is the decision build. When the link degrades, or when the periodic re-check
+ * is due, it docks the receiver on the current antenna for a short dwell, then
+ * on the other one, compares the two dwells and only then moves ANT_SEL - and
+ * only when the trackers agree with a hysteresis-sized margin. The switch is
+ * therefore an explicit, bounded action rather than a blind rotation.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -12,17 +19,38 @@
 
 #if defined(CONFIG_ANT_DIV)
 
+#include <errno.h>
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/printk.h>
 
-#include <string.h>
-
 LOG_MODULE_REGISTER(antenna_div, LOG_LEVEL_INF);
 
+/*
+ * ESB radio primitives used to open a bounded RX gap. They are declared here
+ * instead of including "connection/esb.h" so the host simulation can link this
+ * file against tiny stubs; the authoritative contracts live in esb.h.
+ */
+int esb_radio_operation_begin(void);
+void esb_radio_operation_end(void);
+int esb_stop_rx(void);
+int esb_start_rx(void);
+bool esb_channel_is_busy(void);
+bool esb_pairing_is_active(void);
+
 #define ANTDIV_NODE DT_NODELABEL(antdiv)
+
+/* Loss-trigger window: short enough to react, long enough to be significant. */
+#define AUTO_LOSS_WINDOW_MS 2000U
+/* Retry cadence while another feature owns the radio. */
+#define AUTO_RETRY_MS 20U
+/* How long one phase may keep deferring before the round is abandoned. */
+#define AUTO_PHASE_GRACE_MS 2000U
+/* First measurement after boot, so a bad antenna is not kept for a full period. */
+#define AUTO_FIRST_ROUND_DELAY_MS 5000U
 
 #if DT_NODE_EXISTS(ANTDIV_NODE) && DT_NODE_HAS_PROP(ANTDIV_NODE, ant_sel_gpios)
 #define ANTDIV_HAS_GPIO 1
@@ -31,10 +59,19 @@ static const struct gpio_dt_spec ant_sel_gpio = GPIO_DT_SPEC_GET(ANTDIV_NODE, an
 #define ANTDIV_HAS_GPIO 0
 #endif
 
+enum auto_phase {
+	AUTO_PHASE_CHAMPION = 0,
+	AUTO_PHASE_ROUND_A,
+	AUTO_PHASE_ROUND_B,
+	AUTO_PHASE_RETURN,
+};
+
 static struct antenna_div_stats ant_stats;
 
 static enum antenna_div_mode ant_mode =
-#if defined(CONFIG_ANT_DIV_MODE_ALT)
+#if defined(CONFIG_ANT_DIV_MODE_AUTO)
+	ANTENNA_DIV_MODE_AUTO;
+#elif defined(CONFIG_ANT_DIV_MODE_ALT)
 	ANTENNA_DIV_MODE_ALT;
 #else
 	ANTENNA_DIV_MODE_WINDOW;
@@ -48,6 +85,42 @@ static uint8_t current_ant;
 static uint32_t last_rot[ANTENNA_DIV_TRACKERS];
 static bool gpio_ready;
 static const char *unavailable_reason = "not initialized";
+
+/* Adaptive mode state: only advanced from antenna_div_service(). */
+static enum auto_phase auto_phase;
+static uint32_t auto_phase_deadline_ms;
+static uint32_t auto_phase_started_ms;
+static uint32_t auto_next_round_ms;
+static uint32_t auto_cooldown_until_ms;
+static uint8_t auto_champion;
+static uint8_t auto_candidate;
+static uint8_t auto_confirm;
+static uint16_t auto_rounds;
+static uint16_t auto_switches;
+static uint16_t auto_deferrals;
+static struct antenna_div_decision auto_last_decision;
+
+/* 2 s loss snapshot used by the degradation trigger and the status line. */
+static uint32_t loss_window_start_ms;
+static uint32_t loss_window_rx;
+static uint32_t loss_window_loss;
+static uint16_t auto_loss_rate_pmt;
+static uint32_t auto_loss_window_frames;
+
+static const char *auto_phase_name(enum auto_phase phase)
+{
+	switch (phase) {
+	case AUTO_PHASE_ROUND_A:
+		return "round_a";
+	case AUTO_PHASE_ROUND_B:
+		return "round_b";
+	case AUTO_PHASE_RETURN:
+		return "return";
+	case AUTO_PHASE_CHAMPION:
+	default:
+		return "champion";
+	}
+}
 
 static void apply_antenna(uint8_t ant)
 {
@@ -84,6 +157,239 @@ static void rotate_antenna(void)
 	apply_antenna(antenna_div_policy_pick(ant_mode, rotation));
 }
 
+/*
+ * Move ANT_SEL behind a stopped receiver: the radio-operation gate keeps
+ * OTA / channel change / RSSI scan out, esb_stop_rx() opens a bounded gap,
+ * and the rotation bump makes the straddling sequence gap ambiguous so the
+ * lost frames are never credited to the port that did not hear them.
+ */
+static int switch_radio(uint8_t ant)
+{
+	uint8_t target = (ant != 0U) ? 1U : 0U;
+	int err;
+
+	if (target == current_ant) {
+		return 0;
+	}
+
+	if (esb_radio_operation_begin() != 0) {
+		auto_deferrals++;
+		return -EBUSY;
+	}
+
+	err = esb_stop_rx();
+	if (err == 0) {
+		rotation++;
+		apply_antenna(target);
+		err = esb_start_rx();
+	}
+
+	esb_radio_operation_end();
+
+	if (err != 0) {
+		unavailable_reason = "ant-sel switch: radio restart failed";
+		LOG_ERR("Antenna switch to ANT%u failed (%d)", (unsigned int)(target + 1U), err);
+	}
+
+	return err;
+}
+
+static bool auto_can_measure(void)
+{
+	return !esb_channel_is_busy() && !esb_pairing_is_active();
+}
+
+/*
+ * Sample the aggregate loss rate of the last 2 s. Samples and gaps are the
+ * only evidence the receiver can gather without transmitting, and they cost
+ * nothing: both counters already exist for the measurement table.
+ */
+static void update_loss_window(uint32_t now)
+{
+	uint32_t rx_total = 0U;
+	uint32_t loss_total = 0U;
+	uint32_t rx;
+	uint32_t lost;
+	uint32_t total;
+	uint32_t rate;
+
+	if ((int32_t)(now - loss_window_start_ms) < (int32_t)AUTO_LOSS_WINDOW_MS) {
+		return;
+	}
+
+	for (uint8_t i = 0U; i < ANTENNA_DIV_TRACKERS; i++) {
+		const struct antenna_div_tracker *tracker = &ant_stats.tracker[i];
+
+		if (!tracker->seen) {
+			continue;
+		}
+
+		rx_total += (uint32_t)tracker->samples[0] + (uint32_t)tracker->samples[1];
+		loss_total += (uint32_t)tracker->losses[0] + (uint32_t)tracker->losses[1] +
+			      (uint32_t)tracker->losses_amb;
+	}
+
+	/* Counters saturate (or reset on antenna_div_reset_stats): clamp, no wrap. */
+	rx = (rx_total >= loss_window_rx) ? (rx_total - loss_window_rx) : rx_total;
+	lost = (loss_total >= loss_window_loss) ? (loss_total - loss_window_loss) : loss_total;
+	total = rx + lost;
+
+	loss_window_rx = rx_total;
+	loss_window_loss = loss_total;
+	loss_window_start_ms = now;
+	auto_loss_window_frames = total;
+
+	if (total == 0U) {
+		auto_loss_rate_pmt = 0U;
+		return;
+	}
+
+	rate = (lost * 1000U) / total;
+	auto_loss_rate_pmt = (uint16_t)((rate > 1000U) ? 1000U : rate);
+}
+
+static void auto_schedule_next(uint32_t now)
+{
+	auto_phase = AUTO_PHASE_CHAMPION;
+	auto_next_round_ms = now + (uint32_t)CONFIG_ANT_DIV_AUTO_PERIOD_MS;
+	auto_cooldown_until_ms = now + (uint32_t)CONFIG_ANT_DIV_AUTO_COOLDOWN_MS;
+}
+
+static void auto_start_round(uint32_t now)
+{
+	/* A verdict may only use the traffic heard inside this round. */
+	antenna_div_policy_begin_round(&ant_stats);
+	auto_champion = current_ant;
+	auto_phase = AUTO_PHASE_ROUND_A;
+	auto_phase_started_ms = now;
+	auto_phase_deadline_ms = now + (uint32_t)CONFIG_ANT_DIV_AUTO_DWELL_MS;
+}
+
+static void auto_finish_round(uint32_t now)
+{
+	struct antenna_div_decision decision;
+	uint8_t other = (uint8_t)(auto_champion ^ 1U);
+	uint8_t candidate;
+
+	antenna_div_policy_decide(&ant_stats, auto_champion, CONFIG_ANT_DIV_AUTO_MIN_SAMPLES,
+				  CONFIG_ANT_DIV_AUTO_HYSTERESIS_DB,
+				  CONFIG_ANT_DIV_AUTO_MAJORITY_PCT, &decision);
+	auto_last_decision = decision;
+	auto_rounds++;
+
+	candidate = (decision.winner == 1U) ? 0U : ((decision.winner == 2U) ? 1U : 0xFFU);
+
+	if (candidate == other) {
+		if (auto_candidate == candidate) {
+			if (auto_confirm != UINT8_MAX) {
+				auto_confirm++;
+			}
+		} else {
+			auto_candidate = candidate;
+			auto_confirm = 1U;
+		}
+	} else {
+		auto_candidate = 0U;
+		auto_confirm = 0U;
+	}
+
+	if (auto_confirm >= (uint8_t)CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS &&
+	    auto_candidate == other) {
+		/* The receiver already sits on the winner: adopt it in place. */
+		auto_champion = candidate;
+		auto_switches++;
+		auto_candidate = 0U;
+		auto_confirm = 0U;
+		LOG_INF("Antenna diversity: ANT%u selected (median %d dB, support %u%%)",
+			(unsigned int)(candidate + 1U), (int)decision.median_delta_db,
+			(unsigned int)decision.support_pct);
+		auto_schedule_next(now);
+		return;
+	}
+
+	if (current_ant != auto_champion) {
+		/* Get back to the champion before the next round is scheduled. */
+		auto_phase = AUTO_PHASE_RETURN;
+		auto_phase_started_ms = now;
+		auto_phase_deadline_ms = now + AUTO_PHASE_GRACE_MS;
+		return;
+	}
+
+	auto_schedule_next(now);
+}
+
+static void auto_advance(uint32_t now)
+{
+	if (!auto_can_measure()) {
+		return;
+	}
+
+	switch (auto_phase) {
+	case AUTO_PHASE_CHAMPION: {
+		bool due = (int32_t)(now - auto_next_round_ms) >= 0;
+		bool cooled = (int32_t)(now - auto_cooldown_until_ms) >= 0;
+		bool lossy = (CONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT > 0) &&
+			     (auto_loss_window_frames >=
+			      (uint32_t)CONFIG_ANT_DIV_AUTO_MIN_SAMPLES) &&
+			     (auto_loss_rate_pmt >=
+			      (uint32_t)CONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT);
+
+		if (cooled && (due || lossy)) {
+			auto_start_round(now);
+		}
+		break;
+	}
+	case AUTO_PHASE_ROUND_A: {
+		uint8_t other = (uint8_t)(auto_champion ^ 1U);
+
+		if ((int32_t)(now - auto_phase_deadline_ms) < 0) {
+			break;
+		}
+
+		if (switch_radio(other) == 0) {
+			auto_phase = AUTO_PHASE_ROUND_B;
+			auto_phase_started_ms = now;
+			auto_phase_deadline_ms = now + (uint32_t)CONFIG_ANT_DIV_AUTO_DWELL_MS;
+		} else if ((int32_t)(now - auto_phase_started_ms) >=
+			   (int32_t)((uint32_t)CONFIG_ANT_DIV_AUTO_DWELL_MS +
+				     AUTO_PHASE_GRACE_MS)) {
+			/* The radio stayed busy: abandon this round, keep the champion. */
+			LOG_WRN("Antenna diversity: B dwell skipped, radio busy");
+			auto_candidate = 0U;
+			auto_confirm = 0U;
+			auto_schedule_next(now);
+		} else {
+			auto_phase_deadline_ms = now + AUTO_RETRY_MS;
+		}
+		break;
+	}
+	case AUTO_PHASE_ROUND_B:
+		if ((int32_t)(now - auto_phase_deadline_ms) >= 0) {
+			auto_finish_round(now);
+		}
+		break;
+	case AUTO_PHASE_RETURN:
+		if (current_ant == auto_champion) {
+			auto_schedule_next(now);
+			break;
+		}
+		if (switch_radio(auto_champion) == 0) {
+			auto_schedule_next(now);
+			break;
+		}
+		if ((int32_t)(now - auto_phase_deadline_ms) >= 0) {
+			LOG_WRN("Antenna diversity: staying on ANT%u, return blocked",
+				(unsigned int)(current_ant + 1U));
+			auto_champion = current_ant;
+			auto_schedule_next(now);
+		}
+		break;
+	default:
+		auto_phase = AUTO_PHASE_CHAMPION;
+		break;
+	}
+}
+
 static int antenna_div_init(void)
 {
 #if ANTDIV_HAS_GPIO
@@ -105,7 +411,14 @@ static int antenna_div_init(void)
 	unavailable_reason = NULL;
 	window_start_ms = k_uptime_get_32();
 	apply_antenna(antenna_div_policy_pick(ant_mode, rotation));
-	LOG_INF("Antenna diversity measurement ready (mode %s)", antenna_div_mode_name(ant_mode));
+	auto_champion = current_ant;
+	auto_phase = AUTO_PHASE_CHAMPION;
+	auto_phase_started_ms = window_start_ms;
+	auto_phase_deadline_ms = window_start_ms;
+	auto_next_round_ms = window_start_ms + AUTO_FIRST_ROUND_DELAY_MS;
+	auto_cooldown_until_ms = window_start_ms;
+	loss_window_start_ms = window_start_ms;
+	LOG_INF("Antenna diversity ready (mode %s)", antenna_div_mode_name(ant_mode));
 #else
 	unavailable_reason = "no antdiv devicetree node";
 	LOG_WRN("Antenna diversity disabled: %s", unavailable_reason);
@@ -142,6 +455,7 @@ const char *antenna_div_mode_command_name(enum antenna_div_mode mode)
 		return "set_ant_A";
 	case ANTENNA_DIV_MODE_LOCK_ANT2:
 		return "set_ant_B";
+	case ANTENNA_DIV_MODE_AUTO:
 	case ANTENNA_DIV_MODE_WINDOW:
 	case ANTENNA_DIV_MODE_ALT:
 		return "set_ant_auto";
@@ -149,6 +463,29 @@ const char *antenna_div_mode_command_name(enum antenna_div_mode mode)
 	default:
 		return "set_ant_off";
 	}
+}
+
+static void auto_restart(uint32_t now)
+{
+	auto_phase = AUTO_PHASE_CHAMPION;
+	auto_champion = current_ant;
+	auto_candidate = 0U;
+	auto_confirm = 0U;
+	memset(&auto_last_decision, 0, sizeof(auto_last_decision));
+	auto_rounds = 0U;
+	auto_switches = 0U;
+	auto_deferrals = 0U;
+	auto_phase_started_ms = now;
+	auto_phase_deadline_ms = now;
+	auto_cooldown_until_ms = now;
+	auto_next_round_ms = now + ((ant_mode == ANTENNA_DIV_MODE_AUTO)
+				 ? AUTO_FIRST_ROUND_DELAY_MS
+				 : (uint32_t)CONFIG_ANT_DIV_AUTO_PERIOD_MS);
+	loss_window_start_ms = now;
+	loss_window_rx = 0U;
+	loss_window_loss = 0U;
+	auto_loss_rate_pmt = 0U;
+	auto_loss_window_frames = 0U;
 }
 
 void antenna_div_reset_stats(void)
@@ -159,6 +496,7 @@ void antenna_div_reset_stats(void)
 	packet_count = 0U;
 	window_start_ms = k_uptime_get_32();
 	apply_antenna(antenna_div_policy_pick(ant_mode, rotation));
+	auto_restart(window_start_ms);
 }
 
 void antenna_div_set_mode(enum antenna_div_mode mode)
@@ -167,6 +505,7 @@ void antenna_div_set_mode(enum antenna_div_mode mode)
 	case ANTENNA_DIV_MODE_OFF:
 	case ANTENNA_DIV_MODE_LOCK_ANT1:
 	case ANTENNA_DIV_MODE_LOCK_ANT2:
+	case ANTENNA_DIV_MODE_AUTO:
 	case ANTENNA_DIV_MODE_WINDOW:
 	case ANTENNA_DIV_MODE_ALT:
 		break;
@@ -180,6 +519,7 @@ void antenna_div_set_mode(enum antenna_div_mode mode)
 	packet_count = 0U;
 	window_start_ms = k_uptime_get_32();
 	apply_antenna(antenna_div_policy_pick(ant_mode, rotation));
+	auto_restart(window_start_ms);
 }
 
 void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
@@ -240,19 +580,28 @@ void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
 		}
 		break;
 	default:
+		/* AUTO switches from the maintenance thread, never from the ISR. */
 		break;
 	}
 }
 
 void antenna_div_service(void)
 {
+	uint32_t now;
+
 	if (!gpio_ready) {
 		return;
 	}
 
-	if (ant_mode == ANTENNA_DIV_MODE_WINDOW) {
-		uint32_t now = k_uptime_get_32();
+	now = k_uptime_get_32();
 
+	if (ant_mode == ANTENNA_DIV_MODE_AUTO) {
+		update_loss_window(now);
+		auto_advance(now);
+		return;
+	}
+
+	if (ant_mode == ANTENNA_DIV_MODE_WINDOW) {
 		if ((now - window_start_ms) >= (uint32_t)CONFIG_ANT_DIV_WINDOW_MS) {
 			window_start_ms = now;
 			rotate_antenna();
@@ -298,9 +647,20 @@ static void print_delta(const struct antenna_div_tracker *t)
 	       (int)((mag % 8) * 10 / 8));
 }
 
+static void print_signed_db(int16_t db)
+{
+	printk("%s%d", (db < 0) ? "-" : "+", (int)((db < 0) ? -db : db));
+}
+
 void antenna_div_print_status(void)
 {
-	antenna_div_service();
+	if (ant_mode != ANTENNA_DIV_MODE_AUTO) {
+		/*
+		 * In the manual modes service() performs the timed rotation; the
+		 * adaptive state must not be advanced from the console thread.
+		 */
+		antenna_div_service();
+	}
 
 	printk("Antenna diversity: %s, mode=%s, current=ANT%u\n",
 	       gpio_ready ? "enabled" : "DISABLED", antenna_div_mode_name(ant_mode),
@@ -309,6 +669,25 @@ void antenna_div_print_status(void)
 	if (!gpio_ready) {
 		printk("  reason: %s\n", antenna_div_unavailable_reason());
 		return;
+	}
+
+	if (ant_mode == ANTENNA_DIV_MODE_AUTO) {
+		printk("  auto: phase=%s champion=ANT%u winner=",
+		       auto_phase_name(auto_phase), (unsigned int)(auto_champion + 1U));
+		if (auto_last_decision.winner != 0U) {
+			printk("ANT%u", (unsigned int)auto_last_decision.winner);
+		} else {
+			printk("none");
+		}
+		printk(" valid=%u support=%u%% median=",
+		       (unsigned int)auto_last_decision.valid_trackers,
+		       (unsigned int)auto_last_decision.support_pct);
+		print_signed_db(auto_last_decision.median_delta_db);
+		printk("dB rounds=%u switches=%u deferrals=%u loss=%u.%u%%\n",
+		       (unsigned int)auto_rounds, (unsigned int)auto_switches,
+		       (unsigned int)auto_deferrals,
+		       (unsigned int)(auto_loss_rate_pmt / 10U),
+		       (unsigned int)(auto_loss_rate_pmt % 10U));
 	}
 
 	printk("  trk   ANT1 dBm  n1  loss1    ANT2 dBm  n2  loss2  amb   d(ANT1-ANT2)\n");
