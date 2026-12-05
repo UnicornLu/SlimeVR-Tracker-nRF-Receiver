@@ -819,6 +819,17 @@ if (!relayed && (seq_result == 0 || seq_result == 1)) {
 
 注意 !relayed：中继修复帧带的是转发设备的 RSSI，不能算进本机天线统计。若目标分支没有 relayed 变量，直接写 `if (seq_result == 0 || seq_result == 1)`。tracker_id 用帧所属 tracker 编号；没有 TDMA/tracker 概念的固件固定传 0。
 
+本分支的 tracker 端口（`se2431l-antdiv-port`）实际就是这么接的。tracker 是发送端，唯一能拿到的无线样本是接收器回的 PONG 下行 RSSI，所以在 `case ESB_EVENT_RX_RECEIVED` 里、PONG CRC 校验通过之后固定以 slot 0 喂统计，并把 `ping_failures > 0` 当作 gap：
+
+```c
+/* The tracker is the transmitter: its only radio sample is the
+ * receiver PONG, so feed that downlink RSSI into the shared
+ * diversity statistics under the fixed local tracker slot. */
+antenna_div_note_packet(0U, (int8_t)rx_payload.rssi, ping_failures > 0);
+```
+
+还要在 `static void esb_thread(void)` 的 `while (1) {` 开头加一行 `antenna_div_service();`，否则没有收包时 WINDOW 模式不会按时轮换天线。
+
 ### 5.8 console.c 的改动
 
 在 `#include "connection/esb.h"` 后加 `#include "connection/antenna_div.h"`；命令表加 `{"antdiv", console_cmd_antdiv},`；帮助里加一行说明；然后插入这个函数：
