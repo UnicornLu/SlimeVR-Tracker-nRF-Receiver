@@ -71,6 +71,7 @@ void antdiv_stub_reset(void)
 	antdiv_stub.start_rx_ret = 0;
 	antdiv_stub.channel_busy = 0;
 	antdiv_stub.pairing_active = 0;
+	antdiv_stub.radio_blocked = 0;
 	antdiv_stub.radio_begin_calls = 0;
 	antdiv_stub.radio_end_calls = 0;
 	antdiv_stub.stop_rx_calls = 0;
@@ -121,6 +122,11 @@ bool esb_channel_is_busy(void)
 bool esb_pairing_is_active(void)
 {
 	return antdiv_stub.pairing_active != 0;
+}
+
+bool esb_radio_operation_blocked(void)
+{
+	return antdiv_stub.radio_blocked != 0;
 }
 
 int printk(const char *fmt, ...)

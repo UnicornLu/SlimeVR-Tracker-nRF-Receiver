@@ -433,25 +433,22 @@ static void test_saturation(void)
 {
 	struct antenna_div_stats s;
 
-	printf("\n[saturation] uint16 sample/loss counters\n");
+	printf("\n[saturation] uint32 sample/loss counters stay clamped\n");
 	antenna_div_policy_reset(&s);
 
-	for (uint32_t i = 0; i < 70000u; i++) {
-		antenna_div_policy_note_rx(&s, 1u, 0u, (i & 1u) ? -60 : -61);
-	}
-	CHECK_EQ(s.tracker[1].samples[0], UINT16_MAX, "samples saturate at UINT16_MAX");
+	/* Seed at the ceiling instead of counting to it: a 32-bit counter is
+	 * reached only after ~11 minutes of traffic, which the window logic
+	 * relies on, so the clamp itself is what needs a unit test. */
+	s.tracker[1].samples[0] = UINT32_MAX;
+	s.tracker[1].seen = true;
+	antenna_div_policy_note_rx(&s, 1u, 0u, -60);
+	CHECK_EQ(s.tracker[1].samples[0], UINT32_MAX, "samples clamp at UINT32_MAX");
 	CHECK_EQ(s.tracker[1].samples[1], 0, "other antenna untouched");
+	CHECK_EQ(s.tracker[1].round_samples[0], 1, "round sample still counted");
 
-	int16_t e = antenna_div_policy_ema_q3(&s.tracker[1], 0u);
-	antenna_div_policy_note_rx(&s, 1u, 0u, -70);
-	CHECK(antenna_div_policy_ema_q3(&s.tracker[1], 0u) != e);
-	CHECK_EQ(s.tracker[1].samples[0], UINT16_MAX, "still saturated after another sample");
-	CHECK(e > -1024 && e < 1024);
-
-	for (uint32_t i = 0; i < 70000u; i++) {
-		antenna_div_policy_note_loss(&s, 1u, 1u);
-	}
-	CHECK_EQ(s.tracker[1].losses[1], UINT16_MAX, "losses saturate at UINT16_MAX");
+	s.tracker[1].losses[1] = UINT32_MAX;
+	antenna_div_policy_note_loss(&s, 1u, 1u);
+	CHECK_EQ(s.tracker[1].losses[1], UINT32_MAX, "losses clamp at UINT32_MAX");
 	CHECK_EQ(s.tracker[1].losses[0], 0, "loss on the other antenna untouched");
 
 	antenna_div_policy_reset(&s);

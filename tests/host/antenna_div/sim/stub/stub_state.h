@@ -45,6 +45,7 @@ struct antdiv_stub_state {
 	int start_rx_ret;
 	int channel_busy;
 	int pairing_active;
+	int radio_blocked;
 	int radio_begin_calls;
 	int radio_end_calls;
 	int stop_rx_calls;

@@ -30,18 +30,23 @@ struct antenna_div_tracker {
 	/* Exponential moving average in dBm * 8, alpha = 1/8. */
 	int16_t ema_q3[ANTENNA_DIV_ANT_COUNT];
 	int8_t last_rssi[ANTENNA_DIV_ANT_COUNT];
-	uint16_t samples[ANTENNA_DIV_ANT_COUNT];
-	uint16_t losses[ANTENNA_DIV_ANT_COUNT];
+	/*
+	 * uint32_t: the loss window subtracts snapshots taken 2 s apart, so a
+	 * 16-bit counter would saturate after ~11 minutes and the window would
+	 * then read 100% loss forever.
+	 */
+	uint32_t samples[ANTENNA_DIV_ANT_COUNT];
+	uint32_t losses[ANTENNA_DIV_ANT_COUNT];
 	/* Gaps that straddled an antenna switch: no port can own them. */
-	uint16_t losses_amb;
+	uint32_t losses_amb;
 	/*
 	 * Accumulators for the current adaptive measurement round. They are
 	 * cleared by antenna_div_policy_begin_round() so a verdict only ever
 	 * looks at traffic received during its own A/B dwells.
 	 */
 	int16_t round_ema_q3[ANTENNA_DIV_ANT_COUNT];
-	uint16_t round_samples[ANTENNA_DIV_ANT_COUNT];
-	uint16_t round_losses[ANTENNA_DIV_ANT_COUNT];
+	uint32_t round_samples[ANTENNA_DIV_ANT_COUNT];
+	uint32_t round_losses[ANTENNA_DIV_ANT_COUNT];
 	uint8_t active_ant;
 	bool seen;
 };
@@ -86,7 +91,7 @@ void antenna_div_policy_begin_round(struct antenna_div_stats *stats);
  * trackers agree on. Pure integer arithmetic, no Zephyr, no hardware.
  */
 void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t current_ant,
-			       uint8_t min_samples, uint8_t hysteresis_db,
+			       uint16_t min_samples, uint8_t hysteresis_db,
 			       uint8_t majority_pct, struct antenna_div_decision *out);
 
 const char *antenna_div_mode_name(enum antenna_div_mode mode);

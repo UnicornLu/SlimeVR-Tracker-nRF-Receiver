@@ -24,9 +24,9 @@ static int16_t ema_step(int16_t current_q3, int16_t sample_q3)
 	return (int16_t)(current_q3 + step);
 }
 
-static void saturate_inc(uint16_t *value)
+static void saturate_inc(uint32_t *value)
 {
-	if (*value != UINT16_MAX) {
+	if (*value != UINT32_MAX) {
 		(*value)++;
 	}
 }
@@ -178,15 +178,15 @@ static int16_t round_delta_db(const struct antenna_div_tracker *tracker)
 }
 
 /* True when loss_x/samples_x is not worse than loss_y/samples_y (cross product). */
-static bool loss_rate_not_worse(uint16_t loss_x, uint16_t samples_x, uint16_t loss_y,
-				uint16_t samples_y)
+static bool loss_rate_not_worse(uint32_t loss_x, uint32_t samples_x, uint32_t loss_y,
+				uint32_t samples_y)
 {
-	return (uint32_t)loss_x * (uint32_t)samples_y <=
-	       (uint32_t)loss_y * (uint32_t)samples_x;
+	return (uint64_t)loss_x * (uint64_t)samples_y <=
+	       (uint64_t)loss_y * (uint64_t)samples_x;
 }
 
 void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t current_ant,
-			       uint8_t min_samples, uint8_t hysteresis_db,
+			       uint16_t min_samples, uint8_t hysteresis_db,
 			       uint8_t majority_pct, struct antenna_div_decision *out)
 {
 	int16_t deltas[ANTENNA_DIV_TRACKERS];
@@ -215,7 +215,7 @@ void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t cu
 	for (uint8_t i = 0U; i < ANTENNA_DIV_TRACKERS; i++) {
 		const struct antenna_div_tracker *tracker = &stats->tracker[i];
 		int16_t delta_db;
-		uint16_t weight;
+		uint32_t weight;
 
 		if (!tracker->seen) {
 			continue;
@@ -279,7 +279,16 @@ void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t cu
 		deltas[j] = key;
 	}
 
-	median = deltas[valid / 2U];
+	if ((valid & 1U) != 0U) {
+		median = deltas[valid / 2U];
+	} else {
+		/* Even count: average the two middle values. Taking the upper one
+		 * would make the sign gate one-sided (mirrored evidence would not
+		 * cancel), so the median must sit between the two. */
+		median = (int16_t)(((int32_t)deltas[valid / 2U - 1U] +
+				    (int32_t)deltas[valid / 2U]) /
+				   2);
+	}
 	out->median_delta_db = median;
 
 	/* A dead heat is never a reason to move the switch, even when the

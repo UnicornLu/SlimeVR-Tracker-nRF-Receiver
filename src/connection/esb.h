@@ -293,6 +293,8 @@ int esb_clear_receiver_channel(void);         // Restore default local home
  * do not stop/restore hardware. Active transfer predicates retain exclusion
  * after their admission owner releases this gate. */
 bool esb_channel_is_busy(void);
+/* True when an owner or a fault would refuse esb_radio_operation_begin() now. */
+bool esb_radio_operation_blocked(void);
 int esb_radio_operation_begin(void);
 /* OTA claims the gate even while collection is active. */
 int esb_radio_tracker_ota_begin(void);

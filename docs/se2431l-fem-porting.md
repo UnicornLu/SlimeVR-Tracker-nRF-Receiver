@@ -189,9 +189,9 @@ static int16_t ema_step(int16_t current_q3, int16_t sample_q3)
 	return (int16_t)(current_q3 + step);
 }
 
-static void saturate_inc(uint16_t *value)
+static void saturate_inc(uint32_t *value)
 {
-	if (*value != UINT16_MAX) {
+	if (*value != UINT32_MAX) {
 		(*value)++;
 	}
 }
@@ -803,11 +803,12 @@ config ANT_DIV_MAX_FEM_OUTPUT_DBM
     help
         Ceiling for the FEM output target. The SE2431L PA is rated
         24 dBm at 3.6 V and about 22.5 dBm at 3.3 V, so 24 dBm is the
-        sane maximum; asking for more only saturates the PA. prj.conf
-        sets 30 dBm for the AT2401C boards, so a FEM board without
-        docs/overlays/se2431l-fem.conf fails the build here instead of
-        overdriving the PA. 24 dBm needs a licence; the EU 20 dBm EIRP
-        limit applies to unlicensed use.
+        sane maximum; asking for more only saturates the PA. Boards
+        without a FEM keep the 30 dBm default of CONFIG_RADIO_TX_POWER;
+        a FEM board lowers it in its own defconfig (the DRX board sets
+        24) or the build stops here instead of overdriving the PA.
+        24 dBm needs a licence; the EU 20 dBm EIRP limit applies to
+        unlicensed use.
 config ANT_DIV_AUTO_DWELL_MS
     int "Dwell time per antenna in an adaptive round (ms)"
     depends on ANT_DIV

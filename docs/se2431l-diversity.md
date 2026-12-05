@@ -160,13 +160,15 @@ not rotate in the receive path at all: it runs from the ESB maintenance thread
    CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS (2) consecutive rounds; otherwise the
    round ends back on the champion.
 5. Switch: acquire the radio gate (a busy gate defers the round and retries every
-   20 ms), `esb_stop_rx()`, bump the rotation so straddling sequence gaps fall
-   into the `amb` column, write ANT_SEL, `esb_start_rx()`, release the gate. If
-   RX cannot be restarted the module latches `ant-sel switch: radio restart
-   failed` and stops switching.
+   100 ms, the `esb_thread` tick), `esb_stop_rx()`, bump the rotation so
+   straddling sequence gaps fall into the `amb` column, write ANT_SEL,
+   `esb_start_rx()`, release the gate. If RX cannot be restarted the module
+   latches `ant-sel switch: radio restart failed`, reports itself unavailable and
+   retries `esb_start_rx()` on every tick until the receiver is back.
 
 Rounds are skipped while pairing, OTA, raw data collection or any other radio
-operation owns the radio (`esb_channel_is_busy()` / `esb_pairing_is_active()`).
+operation owns the radio (`esb_channel_is_busy()` / `esb_pairing_is_active()` /
+`esb_radio_operation_blocked()`).
 `esb_rx_discontinuity()` is deliberately not called: a sub-millisecond switch is
 not a deliberate RX blackout.
 
@@ -198,7 +200,9 @@ counters and the current aggregate loss rate, e.g.
 
 If a GPIO write ever fails (`gpio_pin_set_dt()` error), the module stops
 sampling and reports `ant-sel GPIO write failed` instead of labelling samples
-with an antenna the hardware never selected; the fault latches until reboot.
+with an antenna the hardware never selected; the GPIO fault latches until
+reboot. A failed RX restart is different: the module stays unavailable until a
+retry of `esb_start_rx()` succeeds, then it resumes on its own.
 
 ## 5. Why a single radio cannot get full diversity gain
 

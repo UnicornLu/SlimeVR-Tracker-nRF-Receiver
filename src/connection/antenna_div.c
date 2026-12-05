@@ -40,13 +40,17 @@ int esb_stop_rx(void);
 int esb_start_rx(void);
 bool esb_channel_is_busy(void);
 bool esb_pairing_is_active(void);
+bool esb_radio_operation_blocked(void);
 
 #define ANTDIV_NODE DT_NODELABEL(antdiv)
 
 /* Loss-trigger window: short enough to react, long enough to be significant. */
 #define AUTO_LOSS_WINDOW_MS 2000U
-/* Retry cadence while another feature owns the radio. */
-#define AUTO_RETRY_MS 20U
+/*
+ * Retry cadence while another feature owns the radio. antenna_div_service()
+ * runs once per 100 ms esb_thread tick, so a shorter period would only spin.
+ */
+#define AUTO_RETRY_MS 100U
 /* How long one phase may keep deferring before the round is abandoned. */
 #define AUTO_PHASE_GRACE_MS 2000U
 /* First measurement after boot, so a bad antenna is not kept for a full period. */
@@ -158,6 +162,13 @@ static void rotate_antenna(void)
 }
 
 /*
+ * Set when esb_start_rx() failed after a switch attempt: the receiver is
+ * stopped and current_ant already moved, so every tick has to retry the
+ * restart instead of returning early on "same antenna".
+ */
+static bool rx_down;
+
+/*
  * Move ANT_SEL behind a stopped receiver: the radio-operation gate keeps
  * OTA / channel change / RSSI scan out, esb_stop_rx() opens a bounded gap,
  * and the rotation bump makes the straddling sequence gap ambiguous so the
@@ -167,6 +178,10 @@ static int switch_radio(uint8_t ant)
 {
 	uint8_t target = (ant != 0U) ? 1U : 0U;
 	int err;
+
+	if (rx_down) {
+		return -EIO;
+	}
 
 	if (target == current_ant) {
 		return 0;
@@ -182,6 +197,15 @@ static int switch_radio(uint8_t ant)
 		rotation++;
 		apply_antenna(target);
 		err = esb_start_rx();
+		if (err != 0) {
+			/*
+			 * apply_antenna() already moved current_ant: without a latch the
+			 * next tick would return 0 for the same target and leave RX down
+			 * for the whole dwell. service() retries the restart from here.
+			 */
+			rx_down = true;
+			gpio_ready = false;
+		}
 	}
 
 	esb_radio_operation_end();
@@ -196,7 +220,13 @@ static int switch_radio(uint8_t ant)
 
 static bool auto_can_measure(void)
 {
-	return !esb_channel_is_busy() && !esb_pairing_is_active();
+	/*
+	 * channel_is_busy() only knows the startup state and the gate itself;
+	 * OTA and raw collection hold their own flags, so probing the gate would
+	 * otherwise spend a full dwell (plus 2 s of retries) measuring nothing.
+	 */
+	return !esb_channel_is_busy() && !esb_pairing_is_active() &&
+	       !esb_radio_operation_blocked();
 }
 
 /*
@@ -204,10 +234,31 @@ static bool auto_can_measure(void)
  * only evidence the receiver can gather without transmitting, and they cost
  * nothing: both counters already exist for the measurement table.
  */
+/* Lifetime receive/loss totals across every tracker seen so far. */
+static void loss_totals(uint32_t *rx_total, uint32_t *loss_total)
+{
+	uint32_t rx = 0U;
+	uint32_t loss = 0U;
+
+	for (uint8_t i = 0U; i < ANTENNA_DIV_TRACKERS; i++) {
+		const struct antenna_div_tracker *tracker = &ant_stats.tracker[i];
+
+		if (!tracker->seen) {
+			continue;
+		}
+
+		rx += tracker->samples[0] + tracker->samples[1];
+		loss += tracker->losses[0] + tracker->losses[1] + tracker->losses_amb;
+	}
+
+	*rx_total = rx;
+	*loss_total = loss;
+}
+
 static void update_loss_window(uint32_t now)
 {
-	uint32_t rx_total = 0U;
-	uint32_t loss_total = 0U;
+	uint32_t rx_total;
+	uint32_t loss_total;
 	uint32_t rx;
 	uint32_t lost;
 	uint32_t total;
@@ -217,17 +268,7 @@ static void update_loss_window(uint32_t now)
 		return;
 	}
 
-	for (uint8_t i = 0U; i < ANTENNA_DIV_TRACKERS; i++) {
-		const struct antenna_div_tracker *tracker = &ant_stats.tracker[i];
-
-		if (!tracker->seen) {
-			continue;
-		}
-
-		rx_total += (uint32_t)tracker->samples[0] + (uint32_t)tracker->samples[1];
-		loss_total += (uint32_t)tracker->losses[0] + (uint32_t)tracker->losses[1] +
-			      (uint32_t)tracker->losses_amb;
-	}
+	loss_totals(&rx_total, &loss_total);
 
 	/* Counters saturate (or reset on antenna_div_reset_stats): clamp, no wrap. */
 	rx = (rx_total >= loss_window_rx) ? (rx_total - loss_window_rx) : rx_total;
@@ -481,9 +522,13 @@ static void auto_restart(uint32_t now)
 	auto_next_round_ms = now + ((ant_mode == ANTENNA_DIV_MODE_AUTO)
 				 ? AUTO_FIRST_ROUND_DELAY_MS
 				 : (uint32_t)CONFIG_ANT_DIV_AUTO_PERIOD_MS);
+	/*
+	 * Snapshot the lifetime counters instead of clearing them: a zero
+	 * snapshot would divide the whole session's loss by its 2 s share and
+	 * trip the trigger on the first window after boot or a mode change.
+	 */
 	loss_window_start_ms = now;
-	loss_window_rx = 0U;
-	loss_window_loss = 0U;
+	loss_totals(&loss_window_rx, &loss_window_loss);
 	auto_loss_rate_pmt = 0U;
 	auto_loss_window_frames = 0U;
 }
@@ -491,7 +536,11 @@ static void auto_restart(uint32_t now)
 void antenna_div_reset_stats(void)
 {
 	antenna_div_policy_reset(&ant_stats);
-	memset(last_rot, 0, sizeof(last_rot));
+	/*
+	 * Unknown last rotation: a tracker whose first frame after the reset is
+	 * already missing must not charge that gap to the abandoned port.
+	 */
+	memset(last_rot, 0xFF, sizeof(last_rot));
 	rotation = 0U;
 	packet_count = 0U;
 	window_start_ms = k_uptime_get_32();
@@ -514,7 +563,8 @@ void antenna_div_set_mode(enum antenna_div_mode mode)
 	}
 
 	ant_mode = mode;
-	memset(last_rot, 0, sizeof(last_rot));
+	/* Same unknown-rotation marker as reset_stats(): cross-mode gaps are ambiguous. */
+	memset(last_rot, 0xFF, sizeof(last_rot));
 	rotation = 0U;
 	packet_count = 0U;
 	window_start_ms = k_uptime_get_32();
@@ -585,11 +635,37 @@ void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
 	}
 }
 
+/* Retry esb_start_rx() after a switch left the receiver stopped. */
+static void recover_rx(void)
+{
+	if (esb_radio_operation_begin() != 0) {
+		return;
+	}
+
+	int err = esb_start_rx();
+
+	esb_radio_operation_end();
+
+	if (err == 0) {
+		rx_down = false;
+		gpio_ready = true;
+		unavailable_reason = NULL;
+		LOG_INF("Antenna diversity: RX restarted after a failed antenna switch");
+	}
+}
+
 void antenna_div_service(void)
 {
 	uint32_t now;
 
 	if (!gpio_ready) {
+		/*
+		 * A failed restart leaves the receiver stopped; retry on every tick so
+		 * a transient failure cannot silence RX for a whole dwell.
+		 */
+		if (rx_down) {
+			recover_rx();
+		}
 		return;
 	}
 

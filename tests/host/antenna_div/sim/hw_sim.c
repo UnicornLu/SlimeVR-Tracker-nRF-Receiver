@@ -793,6 +793,7 @@ static void auto_setup(void)
 	antdiv_stub.start_rx_ret = 0;
 	antdiv_stub.channel_busy = 0;
 	antdiv_stub.pairing_active = 0;
+	antdiv_stub.radio_blocked = 0;
 	antdiv_stub.radio_begin_calls = 0;
 	antdiv_stub.radio_end_calls = 0;
 	antdiv_stub.stop_rx_calls = 0;
@@ -871,6 +872,40 @@ static void test_auto_pauses_during_pairing(void)
 	CHECK_EQ(current_ant, 0, "antenna untouched");
 	CHECK_EQ(antdiv_stub.radio_begin_calls, 0, "radio never touched");
 }
+
+static void test_auto_pauses_while_collecting(void)
+{
+	printf("\n[auto] OTA/collection owns the radio: no measurement round starts\n");
+	auto_setup();
+	antdiv_stub.radio_blocked = 1;
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
+
+	auto_run(&stream, 20000u);
+
+	CHECK_EQ(auto_rounds, 0, "no round while another owner blocks the radio");
+	CHECK_EQ(current_ant, 0, "antenna untouched");
+	CHECK_EQ(antdiv_stub.radio_begin_calls, 0, "gate never probed");
+}
+
+static void test_auto_recovers_rx_after_failed_restart(void)
+{
+	printf("\n[auto] esb_start_rx() fails once: RX is restarted on a later tick\n");
+	auto_setup();
+	antdiv_stub.start_rx_ret = -5; /* -EIO */
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
+
+	auto_run(&stream, 8000u);
+
+	CHECK_EQ(antenna_div_available(), 0, "module reports itself unavailable");
+	CHECK_EQ(current_ant, 1, "ANT_SEL already moved to the failed port");
+	CHECK_EQ(antdiv_stub.pin_value, 1, "pin follows the attempted switch");
+
+	antdiv_stub.start_rx_ret = 0;
+	auto_run(&stream, 2000u);
+
+	CHECK_EQ(antenna_div_available(), 1, "RX restart recovered the module");
+	CHECK_EQ(antdiv_stub.start_rx_calls > 1, 1, "restart was retried");
+}
 int main(void)
 {
 	printf("antenna_div hardware simulator (real src/connection/antenna_div.c + stub)\n");
@@ -895,6 +930,8 @@ int main(void)
 	test_auto_ignores_small_difference();
 	test_auto_defers_when_radio_busy();
 	test_auto_pauses_during_pairing();
+	test_auto_pauses_while_collecting();
+	test_auto_recovers_rx_after_failed_restart();
 
 	printf("\nSUMMARY checks=%d failures=%d findings=%d\n", g_checks, g_failures,
 	       g_findings);

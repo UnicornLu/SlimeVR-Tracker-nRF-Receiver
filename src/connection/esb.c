@@ -1662,6 +1662,34 @@ bool esb_channel_is_busy(void)
 	       atomic_get(&radio_operation_busy) != 0;
 }
 
+/*
+ * Non-mutating counterpart of esb_radio_operation_begin(): reports whether a
+ * radio owner or a fatal state would refuse the gate right now. Callers that
+ * only decide whether to start work (antenna measurement rounds) use this
+ * instead of taking the gate and releasing it again.
+ */
+bool esb_radio_operation_blocked(void)
+{
+	enum esb_radio_startup startup = atomic_get(&radio_startup_state);
+
+	if (esb_radio_fault || startup != ESB_RADIO_READY) {
+		return true;
+	}
+	if (atomic_get(&radio_operation_busy) != 0) {
+		return true;
+	}
+	if (esb_ota_relay_is_active() || receiver_ota_is_active() ||
+	    data_collect_is_active() || data_collect_batch_is_active()) {
+		return true;
+	}
+	for (uint8_t i = 0; i < MAX_TRACKERS; ++i) {
+		if (esb_ota_relay_abort_pending(i)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int radio_operation_begin(bool replace_collection, bool require_radio)
 {
 	enum esb_radio_startup startup = atomic_get(&radio_startup_state);

@@ -113,13 +113,13 @@ static void test_saturation(void)
 	struct antenna_div_stats stats;
 
 	antenna_div_policy_reset(&stats);
-	stats.tracker[0].samples[0] = UINT16_MAX;
-	stats.tracker[0].losses[0] = UINT16_MAX;
+	stats.tracker[0].samples[0] = UINT32_MAX;
+	stats.tracker[0].losses[0] = UINT32_MAX;
 	stats.tracker[0].seen = true;
 	antenna_div_policy_note_rx(&stats, 0, 0, -50);
 	antenna_div_policy_note_loss(&stats, 0, 0);
-	CHECK(stats.tracker[0].samples[0] == UINT16_MAX);
-	CHECK(stats.tracker[0].losses[0] == UINT16_MAX);
+	CHECK(stats.tracker[0].samples[0] == UINT32_MAX);
+	CHECK(stats.tracker[0].losses[0] == UINT32_MAX);
 }
 
 static void test_invalid_input(void)
@@ -304,6 +304,45 @@ static void test_decide_keeps_incumbent_on_tie(void)
 	CHECK(d.support_pct == 50);
 	CHECK(d.winner == 0);
 }
+static void test_decide_even_median_rejects_mirrored_evidence(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* Two trackers: +3 dB with weight 60 votes ANT1, -25 dB with weight 20
+	 * votes ANT2. ANT1 carries 75% of the vote, but the two middle deltas
+	 * average -11 dB, so the signed median contradicts the count. */
+	round_setup(&stats);
+	feed(&stats, 0, 0, -70, 60);
+	feed(&stats, 0, 1, -73, 60);
+	feed(&stats, 1, 0, -90, 20);
+	feed(&stats, 1, 1, -65, 20);
+	d = decide(&stats, 0);
+	CHECK(d.valid_trackers == 2);
+	CHECK(d.support_pct == 75);
+	CHECK(d.median_delta_db == -11);
+	CHECK(d.winner == 0);
+}
+
+static void test_decide_even_median_mirror(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* Mirrored evidence: ANT2 wins the count with 75%, but the median is
+	 * +11 dB, so the switch must not move in either direction. */
+	round_setup(&stats);
+	feed(&stats, 0, 0, -73, 60);
+	feed(&stats, 0, 1, -70, 60);
+	feed(&stats, 1, 0, -65, 20);
+	feed(&stats, 1, 1, -90, 20);
+	d = decide(&stats, 0);
+	CHECK(d.valid_trackers == 2);
+	CHECK(d.support_pct == 75);
+	CHECK(d.median_delta_db == 11);
+	CHECK(d.winner == 0);
+}
+
 static void test_decide_tie_never_switches_at_50pct_majority(void)
 {
 	struct antenna_div_stats stats;
@@ -337,6 +376,8 @@ int main(void)
 	test_decide_support_too_low();
 	test_decide_loss_veto();
 	test_decide_keeps_incumbent_on_tie();
+	test_decide_even_median_rejects_mirrored_evidence();
+	test_decide_even_median_mirror();
 	test_decide_tie_never_switches_at_50pct_majority();
 	test_mode_names();
 
