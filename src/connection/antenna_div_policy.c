@@ -193,6 +193,10 @@ void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t cu
 	uint32_t weight_ant1 = 0U;
 	uint32_t weight_ant2 = 0U;
 	uint32_t weight_total = 0U;
+	uint32_t silent_ant1 = 0U;
+	uint32_t silent_ant2 = 0U;
+	uint8_t silent = 0U;
+	uint16_t silent_floor;
 	uint8_t valid = 0U;
 	uint8_t candidate;
 	uint32_t winner_weight;
@@ -212,6 +216,11 @@ void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t cu
 		min_samples = 1U;
 	}
 
+	silent_floor = (uint16_t)(min_samples / 4U);
+	if (silent_floor == 0U) {
+		silent_floor = 1U;
+	}
+
 	for (uint8_t i = 0U; i < ANTENNA_DIV_TRACKERS; i++) {
 		const struct antenna_div_tracker *tracker = &stats->tracker[i];
 		int16_t delta_db;
@@ -223,6 +232,21 @@ void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t cu
 
 		if (tracker->round_samples[0] < min_samples ||
 		    tracker->round_samples[1] < min_samples) {
+			/*
+			 * A dead or blocked antenna hears almost nothing while the other
+			 * one keeps receiving. That is far stronger evidence than any dB
+			 * delta, and the delta path cannot express it because the silent
+			 * port has no meaningful EMA.
+			 */
+			if (tracker->round_samples[0] >= min_samples &&
+			    tracker->round_samples[1] < silent_floor) {
+				silent_ant1 += tracker->round_samples[0];
+				silent++;
+			} else if (tracker->round_samples[1] >= min_samples &&
+				   tracker->round_samples[0] < silent_floor) {
+				silent_ant2 += tracker->round_samples[1];
+				silent++;
+			}
 			continue;
 		}
 
@@ -247,6 +271,28 @@ void antenna_div_policy_decide(const struct antenna_div_stats *stats, uint8_t cu
 	}
 
 	out->valid_trackers = valid;
+
+	/*
+	 * One-sided silence outranks the delta vote: switching away from a dead
+	 * antenna is what keeps the link alive, and it only needs a weight
+	 * majority of the trackers that actually heard something on one port.
+	 */
+	if (silent > 0U) {
+		uint32_t silent_total = silent_ant1 + silent_ant2;
+
+		out->valid_trackers = (uint8_t)(valid + silent);
+		if (silent_total > 0U && silent_ant1 != silent_ant2) {
+			uint32_t silent_winner =
+				(silent_ant1 > silent_ant2) ? silent_ant1 : silent_ant2;
+
+			out->support_pct = (uint8_t)((silent_winner * 100U) / silent_total);
+			if (out->support_pct >= majority_pct) {
+				out->winner = (silent_ant1 > silent_ant2) ? 1U : 2U;
+			}
+		}
+		return;
+	}
+
 	if (valid == 0U || weight_total == 0U) {
 		return;
 	}

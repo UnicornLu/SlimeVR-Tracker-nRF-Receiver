@@ -769,6 +769,8 @@ struct auto_stream {
 	uint8_t tracker;
 	int8_t rssi_ant1;
 	int8_t rssi_ant2;
+	bool mute_ant1;
+	bool mute_ant2;
 };
 
 static void auto_run(const struct auto_stream *stream, uint32_t duration_ms)
@@ -777,8 +779,12 @@ static void auto_run(const struct auto_stream *stream, uint32_t duration_ms)
 
 	for (uint32_t elapsed = 0; elapsed < duration_ms; elapsed += step_ms) {
 		int8_t rssi = (current_ant == 0u) ? stream->rssi_ant1 : stream->rssi_ant2;
+		bool muted = (current_ant == 0u) ? stream->mute_ant1 : stream->mute_ant2;
 
-		hw_note(stream->tracker, rssi, false);
+		/* A disconnected antenna hears nothing: drop the packet entirely. */
+		if (!muted) {
+			hw_note(stream->tracker, rssi, false);
+		}
 		antdiv_stub.now_ms += step_ms;
 		antenna_div_service();
 	}
@@ -908,6 +914,49 @@ static void test_auto_recovers_rx_after_failed_restart(void)
 	CHECK_EQ(antenna_div_available(), 1, "RX restart recovered the module");
 	CHECK_EQ(antdiv_stub.start_rx_calls > 1, 1, "restart was retried");
 }
+static void test_auto_leaves_dead_antenna(void)
+{
+	printf("\n[auto] dead ANT1: one-sided silence moves the link to ANT2\n");
+	auto_setup();
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -90, .rssi_ant2 = -55,
+				      .mute_ant1 = true };
+
+	auto_run(&stream, 20000u);
+
+	CHECK_EQ(current_ant, 1, "left the dead port");
+	CHECK_EQ(antdiv_stub.pin_value, 1, "ANT_SEL driven high");
+	CHECK_EQ(auto_switches, 1, "one adopted switch");
+	CHECK_EQ(auto_rounds, 2, "two confirming rounds");
+	CHECK_EQ(auto_last_decision.winner, 2, "silence voted for ANT2");
+	CHECK_EQ(auto_last_decision.valid_trackers, 1, "one silent-evidence tracker");
+	CHECK_EQ(auto_last_decision.median_delta_db, 0, "no dB delta from a silent port");
+	CHECK_EQ(auto_phase, AUTO_PHASE_CHAMPION, "back on the champion track");
+}
+
+static void test_auto_silence_watchdog_starts_a_round(void)
+{
+	printf("\n[auto] champion dies mid-session: the silence watchdog recovers the link\n");
+	auto_setup();
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -60, .rssi_ant2 = -60 };
+
+	/* Traffic on ANT1 arms the watchdog; the first scheduled round is still
+	 * far away, so nothing switches yet.
+	 */
+	auto_run(&stream, 2000u);
+	CHECK_EQ(auto_rounds, 0, "no round before the first period");
+
+	/* The champion antenna dies: no packet arrives while we sit on ANT1, so
+	 * only the watchdog can start the measurement that gets us to ANT2.
+	 */
+	stream.mute_ant1 = true;
+	auto_run(&stream, 20000u);
+
+	CHECK_EQ(current_ant, 1, "watchdog moved the link to ANT2");
+	CHECK_EQ(auto_switches, 1, "one adopted switch");
+	CHECK_EQ(auto_rounds, 2, "silent round plus its confirmation");
+	CHECK_EQ(auto_last_decision.winner, 2, "silence voted for ANT2");
+}
+
 int main(void)
 {
 	printf("antenna_div hardware simulator (real src/connection/antenna_div.c + stub)\n");
@@ -934,6 +983,8 @@ int main(void)
 	test_auto_pauses_during_pairing();
 	test_auto_pauses_while_collecting();
 	test_auto_recovers_rx_after_failed_restart();
+	test_auto_leaves_dead_antenna();
+	test_auto_silence_watchdog_starts_a_round();
 
 	printf("\nSUMMARY checks=%d failures=%d findings=%d\n", g_checks, g_failures,
 	       g_findings);

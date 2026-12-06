@@ -118,6 +118,10 @@ static uint32_t loss_window_loss;
 static uint16_t auto_loss_rate_pmt;
 static uint32_t auto_loss_window_frames;
 static uint32_t auto_block_log_ms;
+/* Last time a packet was recorded, used by the silence watchdog. */
+static uint32_t auto_last_rx_ms;
+/* Armed by traffic: an idle receiver must not keep measuring nothing. */
+static bool auto_silence_armed;
 
 static const char *auto_phase_name(enum auto_phase phase)
 {
@@ -335,6 +339,10 @@ static void auto_finish_round(uint32_t now)
 				  CONFIG_ANT_DIV_AUTO_MAJORITY_PCT, &decision);
 	auto_last_decision = decision;
 	auto_rounds++;
+	/* Heard nothing at all: there is no traffic to guard, stop watching. */
+	if (decision.valid_trackers == 0U) {
+		auto_silence_armed = false;
+	}
 	if (decision.winner != 0U) {
 		LOG_INF("Antenna diversity: round %u winner=ANT%u valid=%u support=%u%% median=%d dB",
 			(unsigned int)auto_rounds, (unsigned int)decision.winner,
@@ -414,8 +422,15 @@ static void auto_advance(uint32_t now)
 			      (uint32_t)CONFIG_ANT_DIV_AUTO_MIN_SAMPLES) &&
 			     (auto_loss_rate_pmt >=
 			      (uint32_t)CONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT);
+		/*
+		 * A deaf champion produces no packets, hence no loss evidence: the
+		 * only way out of that hole is to notice the silence itself.
+		 */
+		bool silent = auto_silence_armed && (CONFIG_ANT_DIV_AUTO_SILENCE_MS > 0) &&
+			      ((int32_t)(now - auto_last_rx_ms) >=
+			       (int32_t)CONFIG_ANT_DIV_AUTO_SILENCE_MS);
 
-		if (cooled && (due || lossy)) {
+		if (cooled && (due || lossy || silent)) {
 			auto_start_round(now);
 		}
 		break;
@@ -507,6 +522,8 @@ static int antenna_div_init(void)
 	auto_next_round_ms = window_start_ms + AUTO_FIRST_ROUND_DELAY_MS;
 	auto_cooldown_until_ms = window_start_ms;
 	auto_block_log_ms = window_start_ms;
+	auto_last_rx_ms = window_start_ms;
+	auto_silence_armed = false;
 	loss_window_start_ms = window_start_ms;
 	LOG_INF("Antenna diversity ready (mode %s)", antenna_div_mode_name(ant_mode));
 #else
@@ -563,6 +580,8 @@ static void auto_restart(uint32_t now)
 	auto_confirm = 0U;
 	auto_pending_confirm = false;
 	auto_block_log_ms = now;
+	auto_last_rx_ms = now;
+	auto_silence_armed = false;
 	memset(&auto_last_decision, 0, sizeof(auto_last_decision));
 	auto_rounds = 0U;
 	auto_switches = 0U;
@@ -642,6 +661,18 @@ void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)
 	if (!gpio_ready || ant_mode == ANTENNA_DIV_MODE_OFF) {
 		return;
 	}
+
+	/*
+	 * The ESB payload carries the RADIO RSSISAMPLE attenuation as a positive
+	 * magnitude; everything above this point works in dBm (stronger = larger),
+	 * which is also what the console prints and what the policy compares.
+	 */
+	if (rssi > 0) {
+		rssi = (int8_t)(-rssi);
+	}
+
+	auto_last_rx_ms = k_uptime_get_32();
+	auto_silence_armed = true;
 
 	uint8_t lost_ant = antenna_div_policy_last_ant(&ant_stats, tracker_id);
 	uint32_t rot_at_last = 0U;

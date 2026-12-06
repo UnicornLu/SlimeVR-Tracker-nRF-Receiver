@@ -826,6 +826,16 @@ config ANT_DIV_AUTO_PERIOD_MS
         Periodic refresh of the champion antenna. Also re-measured
         earlier when the aggregate loss rate crosses the trigger.
 
+config ANT_DIV_AUTO_SILENCE_MS
+    int "Radio-silence watchdog for an adaptive round (ms)"
+    depends on ANT_DIV
+    default 5000
+    range 0 60000
+    help
+        Triggers a measurement after this long without a received frame.
+        A champion that went deaf produces no loss evidence, so silence
+        is the only signal that gets the link back. 0 disables it.
+
 config ANT_DIV_AUTO_COOLDOWN_MS
     int "Minimum time between adaptive switches (ms)"
     depends on ANT_DIV

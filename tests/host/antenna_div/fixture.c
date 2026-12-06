@@ -358,6 +358,62 @@ static void test_decide_tie_never_switches_at_50pct_majority(void)
 	CHECK(d.winner == 0);
 }
 
+static void test_decide_silent_port_votes_for_the_live_one(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* ANT1 hears nothing at all while ANT2 gets a full dwell: vote ANT2. */
+	round_setup(&stats);
+	feed(&stats, 0, 1, -60, 40);
+	d = decide(&stats, 0);
+	CHECK(d.valid_trackers == 1);
+	CHECK(d.support_pct == 100);
+	CHECK(d.median_delta_db == 0);
+	CHECK(d.winner == 2);
+}
+
+static void test_decide_silent_port_mirror(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* Mirror image: a deaf ANT2 must move the vote to ANT1. */
+	round_setup(&stats);
+	feed(&stats, 0, 0, -60, 40);
+	d = decide(&stats, 1);
+	CHECK(d.valid_trackers == 1);
+	CHECK(d.winner == 1);
+}
+
+static void test_decide_leak_on_silent_port_still_counts_as_silent(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* A dead port still leaks the odd packet; two frames are not evidence. */
+	round_setup(&stats);
+	feed(&stats, 0, 0, -80, 2);
+	feed(&stats, 0, 1, -60, 40);
+	d = decide(&stats, 0);
+	CHECK(d.winner == 2);
+	CHECK(d.support_pct == 100);
+}
+
+static void test_decide_split_silence_keeps_the_incumbent(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* Each tracker is deaf on a different port: no majority, no switch. */
+	round_setup(&stats);
+	feed(&stats, 0, 1, -60, 40);
+	feed(&stats, 1, 0, -60, 40);
+	d = decide(&stats, 0);
+	CHECK(d.valid_trackers == 2);
+	CHECK(d.winner == 0);
+}
+
 int main(void)
 {
 	test_reset();
@@ -379,6 +435,10 @@ int main(void)
 	test_decide_even_median_rejects_mirrored_evidence();
 	test_decide_even_median_mirror();
 	test_decide_tie_never_switches_at_50pct_majority();
+	test_decide_silent_port_votes_for_the_live_one();
+	test_decide_silent_port_mirror();
+	test_decide_leak_on_silent_port_still_counts_as_silent();
+	test_decide_split_silence_keeps_the_incumbent();
 	test_mode_names();
 
 	if (failures != 0) {

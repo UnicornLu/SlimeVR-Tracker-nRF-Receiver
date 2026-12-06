@@ -137,6 +137,17 @@ config ANT_DIV_AUTO_PERIOD_MS
         loss trigger. The antenna pattern drifts slowly with the body, so
         a frozen champion is the failure this guards against.
 
+config ANT_DIV_AUTO_SILENCE_MS
+    int "Start a measurement after this much radio silence (ms)"
+    depends on ANT_DIV
+    default 5000
+    range 0 60000
+    help
+        The champion can go deaf: a disconnected or blocked antenna still
+        hears no packets, so there is no loss evidence to trigger on. After
+        this long without a single packet, measure both ports anyway.
+        Set to 0 to disable the watchdog.
+
 config ANT_DIV_AUTO_COOLDOWN_MS
     int "Minimum time between antenna switches (ms)"
     depends on ANT_DIV

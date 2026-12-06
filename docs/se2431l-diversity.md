@@ -145,10 +145,15 @@ not rotate in the receive path at all: it runs from the ESB maintenance thread
 (every 100 ms) and reuses the existing radio-operation gate.
 
 1. CHAMPION: stay on the current antenna. A round starts every
-   CONFIG_ANT_DIV_AUTO_PERIOD_MS (30 s) or when the aggregate loss rate over the
+   CONFIG_ANT_DIV_AUTO_PERIOD_MS (30 s), when the aggregate loss rate over the
    last 2 s reaches CONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT (100 per mille = 10%),
-   provided CONFIG_ANT_DIV_AUTO_COOLDOWN_MS (15 s) has passed since the last
-   switch. Selecting the mode at runtime (`antdiv auto`, `set_ant_auto`) starts a
+   or after CONFIG_ANT_DIV_AUTO_SILENCE_MS (5000 ms) without a single received
+   frame, provided CONFIG_ANT_DIV_AUTO_COOLDOWN_MS (15 s) has passed since the
+   last switch. The silence watchdog exists because a champion that went deaf
+   produces no packets, hence no loss evidence, so nothing else would ever
+   trigger the measurement that gets the link back (`0` disables it). The
+   watchdog is armed by received traffic and disarmed by a round that heard
+   nothing at all, so an idle receiver does not keep measuring. Selecting the mode at runtime (`antdiv auto`, `set_ant_auto`) starts a
    round on the next 100 ms tick instead of waiting for the period; only the
    boot-time default waits AUTO_FIRST_ROUND_DELAY_MS (5 s).
 2. ROUND_A: measure the champion for CONFIG_ANT_DIV_AUTO_DWELL_MS (600 ms).
@@ -158,7 +163,11 @@ not rotate in the receive path at all: it runs from the ESB maintenance thread
    port leads by CONFIG_ANT_DIV_AUTO_HYSTERESIS_DB (3 dB) and the other port's
    gap-loss rate is not better. Votes are weighted by the pair's sample count,
    need CONFIG_ANT_DIV_AUTO_MAJORITY_PCT (60%) of the weight, and the median
-   delta must carry the same sign. The challenger must also win
+   delta must carry the same sign. A tracker whose other port heard almost
+   nothing (a disconnected or blocked antenna hears a quarter of the minimum
+   samples or less) votes for the port that did receive traffic instead: that
+   one-sided silence is stronger evidence than any dB delta and outranks the
+   dB vote. The challenger must also win
    CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS (2) consecutive rounds; otherwise the
    round ends back on the champion. A round that produced a candidate is retried
    1 s later (AUTO_CONFIRM_GAP_MS) rather than one period later, so a clear
@@ -193,8 +202,15 @@ only printed when both sides have samples. The integer q3 EMA has a 3 q3
 (0.375 dB) deadband, well below the 2 dB shadowing of a real link.
 
 The console also accepts `set_ant_A`, `set_ant_B` and `set_ant_auto` (`antdiv
-auto` does the same). Any real GPIO change prints `ant_now_A` / `ant_now_B`, and
-`info` appends `ant_mode: set_ant_A|set_ant_B|set_ant_auto|set_ant_off`.
+auto` does the same). Any real GPIO change prints `ant_now_A` / `ant_now_B` plus
+the average RSSI measured on the port being left, for example
+`ant_now_B rssi_A=-43` (`rssi_A=na` until that port has samples), and `info`
+appends `ant_mode: set_ant_A|set_ant_B|set_ant_auto|set_ant_off`.
+
+All RSSI values are in dBm, so `-43` is stronger than `-70`. The ESB payload
+carries the RADIO `RSSISAMPLE` attenuation as a positive magnitude, so
+`antenna_div_note_packet()` negates it once on entry; everything above that
+point (console, statistics, policy) works in dBm.
 
 `antdiv status` in adaptive mode adds one line with the phase, champion, last
 winner, valid trackers, support percentage, median delta, round/switch/deferral
