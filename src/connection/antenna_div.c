@@ -356,7 +356,13 @@ static void auto_finish_round(uint32_t now)
 
 	candidate = (decision.winner == 1U) ? 0U : ((decision.winner == 2U) ? 1U : 0xFFU);
 
-	if (candidate == other) {
+	if (decision.valid_trackers == 0U) {
+		/*
+		 * An evidence-free round neither supports nor contradicts the pending
+		 * candidate, so keep the confirmation count instead of resetting it.
+		 * Resetting it turned one sparse round into a long outage.
+		 */
+	} else if (candidate == other) {
 		if (auto_candidate == candidate) {
 			if (auto_confirm != UINT8_MAX) {
 				auto_confirm++;
@@ -370,8 +376,11 @@ static void auto_finish_round(uint32_t now)
 		auto_confirm = 0U;
 	}
 
-	auto_pending_confirm = (candidate == other) &&
-			       (auto_confirm < (uint8_t)CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS);
+	if (decision.valid_trackers != 0U) {
+		auto_pending_confirm = (candidate == other) &&
+				       (auto_confirm < (uint8_t)CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS);
+	}
+	/* else: keep the pending confirmation; a blind round says nothing about it. */
 
 	if (auto_confirm >= (uint8_t)CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS &&
 	    auto_candidate == other) {

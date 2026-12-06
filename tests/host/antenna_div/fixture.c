@@ -373,6 +373,23 @@ static void test_decide_silent_port_votes_for_the_live_one(void)
 	CHECK(d.winner == 2);
 }
 
+static void test_decide_weak_port_below_minimum_is_one_sided(void)
+{
+	struct antenna_div_stats stats;
+	struct antenna_div_decision d;
+
+	/* Ten frames on a shadowed port is below the minimum but still far less
+	 * than the live port collected: treat it as one-sided evidence.
+	 */
+	round_setup(&stats);
+	feed(&stats, 0, 0, -78, 10);
+	feed(&stats, 0, 1, -60, 40);
+	d = decide(&stats, 0);
+	CHECK(d.valid_trackers == 1);
+	CHECK(d.winner == 2);
+	CHECK(d.support_pct == 100);
+}
+
 static void test_decide_silent_port_mirror(void)
 {
 	struct antenna_div_stats stats;
@@ -436,6 +453,7 @@ int main(void)
 	test_decide_even_median_mirror();
 	test_decide_tie_never_switches_at_50pct_majority();
 	test_decide_silent_port_votes_for_the_live_one();
+	test_decide_weak_port_below_minimum_is_one_sided();
 	test_decide_silent_port_mirror();
 	test_decide_leak_on_silent_port_still_counts_as_silent();
 	test_decide_split_silence_keeps_the_incumbent();

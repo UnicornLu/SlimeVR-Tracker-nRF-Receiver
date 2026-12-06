@@ -163,13 +163,16 @@ not rotate in the receive path at all: it runs from the ESB maintenance thread
    port leads by CONFIG_ANT_DIV_AUTO_HYSTERESIS_DB (3 dB) and the other port's
    gap-loss rate is not better. Votes are weighted by the pair's sample count,
    need CONFIG_ANT_DIV_AUTO_MAJORITY_PCT (60%) of the weight, and the median
-   delta must carry the same sign. A tracker whose other port heard almost
-   nothing (a disconnected or blocked antenna hears a quarter of the minimum
-   samples or less) votes for the port that did receive traffic instead: that
-   one-sided silence is stronger evidence than any dB delta and outranks the
-   dB vote. The challenger must also win
+   delta must carry the same sign. A tracker whose other port collected fewer
+   frames than the minimum (a disconnected, blocked or deeply shadowed antenna)
+   votes for the port that kept receiving instead: that one-sided evidence is
+   stronger than a dB delta built on a handful of samples and outranks the dB
+   vote. The challenger must also win
    CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS (2) consecutive rounds; otherwise the
-   round ends back on the champion. A round that produced a candidate is retried
+   round ends back on the champion. A round that heard nothing at all is not
+   evidence either way: it keeps the pending confirmation and is retried 1 s
+   later instead of resetting the count (or leaving the receiver parked on a
+   dead port for another period). A round that produced a candidate is retried
    1 s later (AUTO_CONFIRM_GAP_MS) rather than one period later, so a clear
    winner moves ANT_SEL within a few seconds of entering the mode.
 5. Switch: acquire the radio gate (a busy gate defers the round and retries every

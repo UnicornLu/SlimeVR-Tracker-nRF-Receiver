@@ -957,6 +957,30 @@ static void test_auto_silence_watchdog_starts_a_round(void)
 	CHECK_EQ(auto_last_decision.winner, 2, "silence voted for ANT2");
 }
 
+static void test_auto_holds_confirmation_through_evidence_free_round(void)
+{
+	printf("\n[auto] evidence-free round keeps the pending confirmation\n");
+	auto_setup();
+	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
+
+	/* Round 1 finds ANT2 and schedules the confirmation round one second later. */
+	auto_run(&stream, 7000u);
+
+	/* The link collapses for 2 s, so the confirmation round sees no packets at
+	 * all; it must not throw away the pending candidate.
+	 */
+	stream.mute_ant1 = true;
+	stream.mute_ant2 = true;
+	auto_run(&stream, 2000u);
+	stream.mute_ant1 = false;
+	stream.mute_ant2 = false;
+	auto_run(&stream, 6000u);
+
+	CHECK_EQ(current_ant, 1, "the held confirmation still adopted ANT2");
+	CHECK_EQ(auto_switches, 1, "one adopted switch");
+	CHECK_EQ(auto_rounds, 3, "candidate round, empty round, confirmation");
+}
+
 int main(void)
 {
 	printf("antenna_div hardware simulator (real src/connection/antenna_div.c + stub)\n");
@@ -985,6 +1009,7 @@ int main(void)
 	test_auto_recovers_rx_after_failed_restart();
 	test_auto_leaves_dead_antenna();
 	test_auto_silence_watchdog_starts_a_round();
+	test_auto_holds_confirmation_through_evidence_free_round();
 
 	printf("\nSUMMARY checks=%d failures=%d findings=%d\n", g_checks, g_failures,
 	       g_findings);
