@@ -55,6 +55,12 @@ bool esb_radio_operation_blocked(void);
 #define AUTO_PHASE_GRACE_MS 2000U
 /* First measurement after boot, so a bad antenna is not kept for a full period. */
 #define AUTO_FIRST_ROUND_DELAY_MS 5000U
+/*
+ * A round that found a candidate asks for one more verdict, so its retry runs
+ * back-to-back with the first one: a clear winner must not wait a full
+ * re-check period before ANT_SEL moves.
+ */
+#define AUTO_CONFIRM_GAP_MS 1000U
 
 #if DT_NODE_EXISTS(ANTDIV_NODE) && DT_NODE_HAS_PROP(ANTDIV_NODE, ant_sel_gpios)
 #define ANTDIV_HAS_GPIO 1
@@ -99,6 +105,7 @@ static uint32_t auto_cooldown_until_ms;
 static uint8_t auto_champion;
 static uint8_t auto_candidate;
 static uint8_t auto_confirm;
+static bool auto_pending_confirm;
 static uint16_t auto_rounds;
 static uint16_t auto_switches;
 static uint16_t auto_deferrals;
@@ -110,6 +117,7 @@ static uint32_t loss_window_rx;
 static uint32_t loss_window_loss;
 static uint16_t auto_loss_rate_pmt;
 static uint32_t auto_loss_window_frames;
+static uint32_t auto_block_log_ms;
 
 static const char *auto_phase_name(enum auto_phase phase)
 {
@@ -296,11 +304,21 @@ static void auto_schedule_next(uint32_t now)
 	auto_cooldown_until_ms = now + (uint32_t)CONFIG_ANT_DIV_AUTO_COOLDOWN_MS;
 }
 
+static void auto_schedule_confirm(uint32_t now)
+{
+	/* The verdict has to repeat, so measure again right away. */
+	auto_phase = AUTO_PHASE_CHAMPION;
+	auto_next_round_ms = now + AUTO_CONFIRM_GAP_MS;
+	auto_cooldown_until_ms = now;
+}
+
 static void auto_start_round(uint32_t now)
 {
 	/* A verdict may only use the traffic heard inside this round. */
 	antenna_div_policy_begin_round(&ant_stats);
 	auto_champion = current_ant;
+	LOG_INF("Antenna diversity: measuring ANT%u then ANT%u",
+		(unsigned int)(auto_champion + 1U), (unsigned int)((auto_champion ^ 1U) + 1U));
 	auto_phase = AUTO_PHASE_ROUND_A;
 	auto_phase_started_ms = now;
 	auto_phase_deadline_ms = now + (uint32_t)CONFIG_ANT_DIV_AUTO_DWELL_MS;
@@ -317,6 +335,16 @@ static void auto_finish_round(uint32_t now)
 				  CONFIG_ANT_DIV_AUTO_MAJORITY_PCT, &decision);
 	auto_last_decision = decision;
 	auto_rounds++;
+	if (decision.winner != 0U) {
+		LOG_INF("Antenna diversity: round %u winner=ANT%u valid=%u support=%u%% median=%d dB",
+			(unsigned int)auto_rounds, (unsigned int)decision.winner,
+			(unsigned int)decision.valid_trackers, (unsigned int)decision.support_pct,
+			(int)decision.median_delta_db);
+	} else {
+		LOG_INF("Antenna diversity: round %u no winner (valid=%u support=%u%% median=%d dB)",
+			(unsigned int)auto_rounds, (unsigned int)decision.valid_trackers,
+			(unsigned int)decision.support_pct, (int)decision.median_delta_db);
+	}
 
 	candidate = (decision.winner == 1U) ? 0U : ((decision.winner == 2U) ? 1U : 0xFFU);
 
@@ -334,6 +362,9 @@ static void auto_finish_round(uint32_t now)
 		auto_confirm = 0U;
 	}
 
+	auto_pending_confirm = (candidate == other) &&
+			       (auto_confirm < (uint8_t)CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS);
+
 	if (auto_confirm >= (uint8_t)CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS &&
 	    auto_candidate == other) {
 		/* The receiver already sits on the winner: adopt it in place. */
@@ -341,6 +372,7 @@ static void auto_finish_round(uint32_t now)
 		auto_switches++;
 		auto_candidate = 0U;
 		auto_confirm = 0U;
+		auto_pending_confirm = false;
 		LOG_INF("Antenna diversity: ANT%u selected (median %d dB, support %u%%)",
 			(unsigned int)(candidate + 1U), (int)decision.median_delta_db,
 			(unsigned int)decision.support_pct);
@@ -362,6 +394,14 @@ static void auto_finish_round(uint32_t now)
 static void auto_advance(uint32_t now)
 {
 	if (!auto_can_measure()) {
+		/* Only announce a block that actually postpones a due round. */
+		bool due_now = (int32_t)(now - auto_next_round_ms) >= 0;
+
+		if (auto_phase == AUTO_PHASE_CHAMPION && due_now &&
+		    (int32_t)(now - auto_block_log_ms) >= 0) {
+			LOG_WRN("Antenna diversity: measurement deferred (radio busy)");
+			auto_block_log_ms = now + 10000U;
+		}
 		return;
 	}
 
@@ -411,11 +451,19 @@ static void auto_advance(uint32_t now)
 		break;
 	case AUTO_PHASE_RETURN:
 		if (current_ant == auto_champion) {
-			auto_schedule_next(now);
+			if (auto_pending_confirm) {
+				auto_schedule_confirm(now);
+			} else {
+				auto_schedule_next(now);
+			}
 			break;
 		}
 		if (switch_radio(auto_champion) == 0) {
-			auto_schedule_next(now);
+			if (auto_pending_confirm) {
+				auto_schedule_confirm(now);
+			} else {
+				auto_schedule_next(now);
+			}
 			break;
 		}
 		if ((int32_t)(now - auto_phase_deadline_ms) >= 0) {
@@ -458,6 +506,7 @@ static int antenna_div_init(void)
 	auto_phase_deadline_ms = window_start_ms;
 	auto_next_round_ms = window_start_ms + AUTO_FIRST_ROUND_DELAY_MS;
 	auto_cooldown_until_ms = window_start_ms;
+	auto_block_log_ms = window_start_ms;
 	loss_window_start_ms = window_start_ms;
 	LOG_INF("Antenna diversity ready (mode %s)", antenna_div_mode_name(ant_mode));
 #else
@@ -512,6 +561,8 @@ static void auto_restart(uint32_t now)
 	auto_champion = current_ant;
 	auto_candidate = 0U;
 	auto_confirm = 0U;
+	auto_pending_confirm = false;
+	auto_block_log_ms = now;
 	memset(&auto_last_decision, 0, sizeof(auto_last_decision));
 	auto_rounds = 0U;
 	auto_switches = 0U;
@@ -570,6 +621,14 @@ void antenna_div_set_mode(enum antenna_div_mode mode)
 	window_start_ms = k_uptime_get_32();
 	apply_antenna(antenna_div_policy_pick(ant_mode, rotation));
 	auto_restart(window_start_ms);
+
+	if (mode == ANTENNA_DIV_MODE_AUTO) {
+		/*
+		 * The console asked for adaptive operation: measure on the next
+		 * 100 ms tick rather than waiting out AUTO_FIRST_ROUND_DELAY_MS again.
+		 */
+		auto_next_round_ms = window_start_ms;
+	}
 }
 
 void antenna_div_note_packet(uint8_t tracker_id, int8_t rssi, bool gap)

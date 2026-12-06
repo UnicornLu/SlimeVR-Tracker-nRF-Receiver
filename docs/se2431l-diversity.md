@@ -148,7 +148,9 @@ not rotate in the receive path at all: it runs from the ESB maintenance thread
    CONFIG_ANT_DIV_AUTO_PERIOD_MS (30 s) or when the aggregate loss rate over the
    last 2 s reaches CONFIG_ANT_DIV_AUTO_LOSS_TRIGGER_PMT (100 per mille = 10%),
    provided CONFIG_ANT_DIV_AUTO_COOLDOWN_MS (15 s) has passed since the last
-   switch.
+   switch. Selecting the mode at runtime (`antdiv auto`, `set_ant_auto`) starts a
+   round on the next 100 ms tick instead of waiting for the period; only the
+   boot-time default waits AUTO_FIRST_ROUND_DELAY_MS (5 s).
 2. ROUND_A: measure the champion for CONFIG_ANT_DIV_AUTO_DWELL_MS (600 ms).
 3. ROUND_B: switch to the other port and measure it for the same dwell.
 4. Verdict (`antenna_div_policy_decide`): both ports of a tracker need
@@ -158,7 +160,9 @@ not rotate in the receive path at all: it runs from the ESB maintenance thread
    need CONFIG_ANT_DIV_AUTO_MAJORITY_PCT (60%) of the weight, and the median
    delta must carry the same sign. The challenger must also win
    CONFIG_ANT_DIV_AUTO_CONFIRM_ROUNDS (2) consecutive rounds; otherwise the
-   round ends back on the champion.
+   round ends back on the champion. A round that produced a candidate is retried
+   1 s later (AUTO_CONFIRM_GAP_MS) rather than one period later, so a clear
+   winner moves ANT_SEL within a few seconds of entering the mode.
 5. Switch: acquire the radio gate (a busy gate defers the round and retries every
    100 ms, the `esb_thread` tick), `esb_stop_rx()`, bump the rotation so
    straddling sequence gaps fall into the `amb` column, write ANT_SEL,

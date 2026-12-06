@@ -809,8 +809,10 @@ static void test_auto_switches_to_stronger_port(void)
 	auto_setup();
 	struct auto_stream stream = { .tracker = 0u, .rssi_ant1 = -70, .rssi_ant2 = -60 };
 
-	/* The first round starts 5 s after boot, the second confirms 30 s later. */
-	auto_run(&stream, 40000u);
+	/* Entering AUTO measures on the next tick; the confirmation round follows 1 s later,
+	 * so 20 s covers both rounds and ends before the periodic re-check.
+	 */
+	auto_run(&stream, 20000u);
 
 	CHECK_EQ(current_ant, 1, "switched to ANT2");
 	CHECK_EQ(antdiv_stub.pin_value, 1, "ANT_SEL driven high");

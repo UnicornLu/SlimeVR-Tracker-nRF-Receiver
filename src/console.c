@@ -1173,7 +1173,7 @@ static void console_thread(void)
 				antenna_div_print_status();
 			} else if (strcmp(arg, "auto") == 0) {
 				antenna_div_set_mode(ANTENNA_DIV_MODE_AUTO);
-				printk("Antenna diversity adaptive: dwell %d ms, re-check %d ms\n",
+				printk("Antenna diversity adaptive: dwell %d ms, re-check %d ms, measuring now\n",
 				       CONFIG_ANT_DIV_AUTO_DWELL_MS, CONFIG_ANT_DIV_AUTO_PERIOD_MS);
 			} else if (strcmp(arg, "ant1") == 0) {
 				antenna_div_set_mode(ANTENNA_DIV_MODE_LOCK_ANT1);
